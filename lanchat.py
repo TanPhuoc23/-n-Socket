@@ -1,5 +1,26 @@
 """Chat và gửi tệp ngang hàng qua LAN. Chạy với --help để xem tham số."""
-# HƯỚNG DẪN ĐỌC CHO NGƯỜI MỚI
+# =============================================================================
+# PHÂN CÔNG DỰ ÁN LAN CHAT CHO 3 THÀNH VIÊN
+#
+# THÀNH VIÊN 1 — GIAO DIỆN TERMINAL VÀ ĐIỀU KHIỂN CHƯƠNG TRÌNH
+# Phụ trách: Terminal, Chat.command(), Chat.run(), main().
+# Làm phần nhập/xuất terminal, hướng dẫn lệnh, xử lý /chat, /send,
+# /status, /leave, /quit và khởi chạy các phần mạng.
+#
+# THÀNH VIÊN 2 — UDP VÀ QUẢN LÝ NGƯỜI DÙNG TRỰC TUYẾN
+# Phụ trách: Chat.broadcast(), Chat.discover(), Chat.drop(), Chat.accept().
+# Làm phần phát HELLO, tìm địa chỉ người dùng, cập nhật trạng thái online/away,
+# hết hạn người dùng cũ và nhận kết nối TCP mới.
+#
+# THÀNH VIÊN 3 — GIAO THỨC TCP, CHAT VÀ TRUYỀN TỆP
+# Phụ trách: fields(), read_field(), read_size(), transfer(), receive_file(),
+# Chat.receive(), Chat.select(), Chat.receive_offer(), Chat.send_file().
+# Làm phần đóng khung dữ liệu, chat hai chiều, hỏi xác nhận y/N,
+# gửi tệp, hiện tiến độ và dọn tệp nhận dở nếu truyền lỗi.
+#
+# Khối lượng chia theo ba mảng chức năng và đầu việc kiểm thử tương ứng.
+# Cả nhóm cùng tích hợp và kiểm tra chương trình trước khi nộp.
+# =============================================================================# HƯỚNG DẪN ĐỌC CHO NGƯỜI MỚI
 # Dòng bắt đầu bằng # là chú thích để đọc, Python bỏ qua khi chạy.
 # import nạp thư viện; def khai báo hàm (một nhóm lệnh có tên); class gom dữ liệu và hàm.
 # Phần thụt lề sau dấu : thuộc về khối lệnh đó. Không tùy ý xóa khoảng trắng đầu dòng.
@@ -191,6 +212,7 @@ def keyboard():
 
 
 # Lớp quản lý màn hình và dòng đang nhập; mỗi đối tượng có bản nháp và khóa riêng.
+# >>> THÀNH VIÊN 1: GIAO DIỆN TERMINAL <<<
 class Terminal:
     # Hàm khởi tạo tự chạy khi tạo một đối tượng; chuẩn bị các biến thuộc đối tượng đó. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
     def __init__(self):
@@ -297,6 +319,7 @@ class Chat:
         self.changed, self.stopped = threading.Event(), threading.Event()
 
     # Luồng UDP gửi sự hiện diện của mình mỗi 3 giây hoặc ngay khi đổi trạng thái. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+    # >>> THÀNH VIÊN 2: PHÁT HIỆN NGƯỜI DÙNG QUA UDP <<<
     def broadcast(self, udp, address, port):
         # Lặp công việc cho tới khi tín hiệu dừng được bật.
         while not self.stopped.is_set():
@@ -380,6 +403,7 @@ class Chat:
             background(self.receive, sock)
 
     # Đọc khung theo thứ tự và xử lý tin nhắn, lời mời nhận tệp hoặc đóng hội thoại. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+    # >>> THÀNH VIÊN 3: NHẬN KHUNG CHAT VÀ LỜI MỜI TỆP QUA TCP <<<
     def receive(self, sock, name=None):
         # Nếu đã có tên truyền vào thì đây là kết nối mình chủ động mở; ngược lại phải đọc INTRO trước.
         outgoing = name is not None
@@ -579,6 +603,7 @@ class Chat:
             self.log(f"[!] Gửi tệp thất bại: {exc}")
 
     # Đầu vào là một dòng chữ; ưu tiên trả lời y/N cho lời mời, rồi xử lý lệnh hoặc tin. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+    # >>> THÀNH VIÊN 1: XỬ LÝ LỆNH VÀ TIN NHẮN NGƯỜI DÙNG <<<
     def command(self, line):
         # Giữ khóa trong khối thụt lề, tự nhả khóa khi ra khỏi khối để tránh nhiều luồng sửa cùng dữ liệu.
         with self.lock:
@@ -665,6 +690,7 @@ class Chat:
                 self.log(f"[{self.name}] {line}")
 
     # Khởi tạo socket, chạy các luồng mạng và xử lý bàn phím tới khi người dùng thoát. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+    # >>> THÀNH VIÊN 1: KHỞI CHẠY ỨNG DỤNG VÀ VÒNG NHẬP LỆNH <<<
     def run(self, args, terminal):
         # Tạo listener TCP và socket UDP IPv4. SOCK_DGRAM là UDP; socket mặc định ở đây dùng TCP.
         with socket.socket() as server, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
