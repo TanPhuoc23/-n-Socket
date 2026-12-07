@@ -1,11 +1,15 @@
 """Kiểm thử hai peer qua socket loopback, không cần hai máy."""
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
+from unittest.mock import patch
+
 import os
 import socket
 import tempfile
 import time
 from pathlib import Path
 
-from lanchat import Chat, background, fields
+from lanchat import Chat, Terminal, background, fields
 
 
 def wait(check):
@@ -45,7 +49,33 @@ def presence_timing():
     print(f"Presence UDP: {elapsed:.2f} s; loại peer sau {lifetime:.2f} s.")
 
 
+def terminal_lock_order():
+    terminal = Terminal()
+    chat = Chat("An", terminal.log)
+
+    def prompt():
+        assert not terminal.lock.locked(), "Đọc dấu nhắc khi đang giữ khóa terminal"
+        return chat.prompt()
+
+    terminal.prompt = prompt
+    keys = iter("a\rb\r")
+    output = StringIO()
+    with patch("sys.stdin.isatty", return_value=True), patch(
+        "lanchat.keyboard", return_value=nullcontext(lambda: next(keys, ""))
+    ), redirect_stdout(output):
+        lines = terminal.lines()
+        assert next(lines) == "a"
+        terminal.typing = True
+        with chat.lock:
+            terminal.log("Tin đến")
+        assert next(lines) == "b"
+        lines.close()
+    assert "Tin đến" in output.getvalue() and "> a" in output.getvalue()
+    print("PASS: thứ tự khóa terminal và giữ bản nháp.")
+
+
 def main():
+    terminal_lock_order()
     presence_timing()
     events = []
     a, b = (Chat(n, events.append) for n in ("An", "Bình"))
