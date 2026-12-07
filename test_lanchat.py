@@ -5,7 +5,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from lanchat import Chat, background, fields, read_field
+from lanchat import Chat, background, fields
 
 
 def wait(check):
@@ -15,7 +15,38 @@ def wait(check):
         time.sleep(.02)
 
 
+def presence_timing():
+    peer = Chat("Đo UDP", lambda _: None)
+    with socket.socket(type=socket.SOCK_DGRAM) as udp:
+        udp.bind(("127.0.0.1", 0))
+        udp.settimeout(4)
+        background(peer.broadcast, udp, udp.getsockname(), 5001)
+        first = udp.recv(512)
+        start = time.monotonic()
+        assert udp.recv(512) == first
+        elapsed = time.monotonic() - start
+        assert 2.5 < elapsed < 3.7
+        peer.stopped.set()
+        peer.changed.set()
+    observer = Chat("Quan sát", lambda _: None)
+    with socket.socket(type=socket.SOCK_DGRAM) as udp:
+        udp.bind(("127.0.0.1", 0))
+        udp.settimeout(.1)
+        background(observer.discover, udp)
+        udp.sendto(first, udp.getsockname())
+        wait(lambda: peer.name in observer.peers)
+        start = observer.peers[peer.name][2]
+        while peer.name in observer.peers:
+            assert time.monotonic() - start < 11.5
+            time.sleep(.02)
+        lifetime = time.monotonic() - start
+        assert lifetime >= 10
+        observer.stopped.set()
+    print(f"Presence UDP: {elapsed:.2f} s; loại peer sau {lifetime:.2f} s.")
+
+
 def main():
+    presence_timing()
     events = []
     a, b = (Chat(n, events.append) for n in ("An", "Bình"))
     with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as udp:
@@ -44,31 +75,15 @@ def main():
             try:
                 source = Path("dữ liệu.bin")
                 source.write_bytes(bytes(range(256)) * 1024)
-                for reply in ("", "n"):
-                    events.clear()
-                    a.command('/send "dữ liệu.bin"')
-                    wait(lambda: any("Tải về? [y/N]" in line for line in events))
-                    assert not Path("downloads").exists()
-                    a.command("Chờ trả lời")
-                    wait(lambda: "[An] Chờ trả lời" in events)
-                    b.command(reply)
-                    wait(lambda: any("Người nhận không tải" in line for line in events))
-                    assert not Path("downloads").exists()
                 for filename in ("dữ liệu.bin", "dữ liệu_1.bin"):
                     events.clear()
                     a.command('/send "dữ liệu.bin"')
-                    wait(lambda: any("Tải về? [y/N]" in line for line in events))
                     dest = Path("downloads", filename)
-                    assert not dest.exists()
-                    b.command("y")
-                    wait(lambda: dest.exists() and dest.read_bytes() == source.read_bytes())
-                    wait(lambda: any("100%" in line for line in events))
+                    wait(lambda: any("Gửi dữ liệu.bin · Bình · 100%" in line for line in events))
+                    assert dest.read_bytes() == source.read_bytes()
                 events.clear()
-                with socket.create_connection(address, timeout=5) as partial, partial.makefile("rb") as reader:
-                    partial.sendall(fields("INTRO", "An", "OFFER", "broken", 10))
-                    wait(lambda: any("Tải về? [y/N]" in line for line in events))
-                    b.command("y")
-                    assert read_field(reader) == "YES"
+                with socket.create_connection(address, timeout=5) as partial:
+                    partial.sendall(fields("INTRO", "An", "FILE", "broken", 10))
                     partial.sendall(b"x")
                     wait(lambda: Path("downloads/broken").exists())
                     a.command("Đang truyền")
@@ -76,6 +91,21 @@ def main():
                 wait(lambda: not Path("downloads/broken").exists())
             finally:
                 os.chdir(previous)
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "messages.sqlite3"
+            for peer in (a, b):
+                peer.enable_history(db)
+            a.command("Tin cần lưu")
+            wait(lambda: bool(b.history(["dm", "An"])))
+            a.command("/group Bình")
+            a.command("Tin nhóm")
+            group = ["group", "An", "Bình"]
+            wait(lambda: bool(b.history(group)))
+            reopened = Chat("An", events.append)
+            reopened.enable_history(db)
+            assert reopened.history(["dm", "Bình"])[0]["body"] == "Tin cần lưu"
+            assert reopened.history(group)[0]["sender"] == "An"
+            assert reopened.history(["dm", "An"]) == []
         a.command("/leave")
         wait(lambda: b.partner is None)
         for peer in (a, b):

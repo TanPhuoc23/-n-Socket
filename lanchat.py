@@ -1,5 +1,4 @@
 """Chat và gửi tệp ngang hàng qua LAN (hỗ trợ 1-1 và nhóm). Chạy với --help để xem tham số."""
-
 # HƯỚNG DẪN ĐỌC CHO NGƯỜI MỚI
 # Dòng bắt đầu bằng # là chú thích để đọc, Python bỏ qua khi chạy.
 # import nạp thư viện; def khai báo hàm (một nhóm lệnh có tên); class gom dữ liệu và hàm.
@@ -12,60 +11,61 @@
 # Chuỗi (str) dùng để biểu diễn chữ. Socket gửi byte, nên cần encode()/decode() để chuyển đổi.
 # Ví dụ khởi động: python lanchat.py --name An --port 5001
 # Luồng chính nhận bàn phím; các luồng nền tìm peer, nhận chat và truyền tệp.
-# Trình tự nhận tệp: OFFER (tên/kích thước) -> YES/NO -> byte nội dung -> DONE.
-# Nếu dùng bản không hỗ trợ OFFER, hai bên vẫn có thể chat nhưng không gửi tệp theo xác nhận.
 # Nạp argparse để đọc các tham số bạn gõ khi chạy, ví dụ --name An và --port 5001.
 # ==============================================================================
+# Các tiêu đề lớn bên dưới đánh dấu phần code mỗi thành viên phụ trách.
+# ==============================================================================
+
 # PHÂN CÔNG ĐỒ ÁN LAN CHAT CHO 3 THÀNH VIÊN
 # THÀNH VIÊN 1: Terminal, các lệnh người dùng và khởi chạy chương trình.
 # THÀNH VIÊN 2: UDP tìm peer, trạng thái online và quản lý kết nối.
 # THÀNH VIÊN 3: TCP, chat 1-1/nhóm và gửi/nhận tệp.
-# Các tiêu đề lớn bên dưới đánh dấu phần code mỗi thành viên phụ trách.
-# ==============================================================================
 import argparse
-
+import json
+import sqlite3
+import secrets
 # Nạp os để làm việc với hệ điều hành, loại máy Windows và thông tin tệp.
+
 import os
-
 # Nạp socket để tạo các đầu kết nối mạng TCP và UDP.
+
 import socket
-
 # Nạp sys để đọc bàn phím (stdin) và ghi ra terminal (stdout).
+
 import sys
-
 # Nạp threading để chạy nhiều công việc cùng lúc, ví dụ vừa nhận tin vừa chờ bạn gõ.
+
 import threading
-
 # Nạp time để đo khoảng thời gian đã trôi qua.
-import time
 
+import time
 # defaultdict(list) tạo danh sách rỗng tự động khi gặp một tên người dùng chưa có.
+
 from collections import defaultdict
 
-# contextmanager hỗ trợ khối with; suppress bỏ qua riêng loại lỗi được chỉ định.
-from contextlib import contextmanager, suppress
-
+from contextlib import closing, contextmanager, suppress
 # count() sinh các số 0, 1, 2... để tìm tên tệp chưa bị trùng.
+
 from itertools import count
-
 # Path thao tác đường dẫn và tệp; PureWindowsPath hỗ trợ kiểm tra tên dành riêng trên Windows.
+
 from pathlib import Path, PureWindowsPath
-
-
 # Hàm chạy một công việc trên luồng nền để công việc chính không phải chờ. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
+
 # ================= THANH VIEN 3: GIAO THUC VA TRUYEN DU LIEU =================
 def background(target, *args):
     # Tạo rồi chạy luồng nền: target là hàm cần chạy, args là các đối số. daemon=True cho phép thoát khi luồng chính kết thúc.
     threading.Thread(target=target, args=args, daemon=True).start()
-
-
 # Đóng gói các trường header thành byte theo giao thức phân cách bằng dấu |. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
+
 def fields(*parts):
     # Đổi từng phần sang chuỗi, ghép bằng | rồi mã hóa UTF-8 thành byte để gửi qua socket. Ví dụ MSG, 5 thành b'MSG|5|'.
     return ("|".join(map(str, parts)) + "|").encode()
 
 
-# Đọc một trường header từ luồng TCP. TCP có thể chia dữ liệu thành nhiều lần nhận. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+# Đọc một trường header từ luồng TCP. TCP có thể chia dữ liệu thành nhiều lần nhận.
 def read_field(reader):
     # Tạo vùng chứa byte có thể nối thêm dữ liệu, ban đầu rỗng.
     data = bytearray()
@@ -83,9 +83,9 @@ def read_field(reader):
         # Nối byte vừa đọc vào cuối vùng chứa.
         data.extend(char)
     raise ValueError("Header quá dài.")
-
-
 # Đọc và kiểm tra số byte mà bên gửi khai báo. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
+
 def read_size(reader):
     # Đọc một trường dạng chữ rồi đổi sang số nguyên, ví dụ chuỗi '123' thành số 123.
     size = int(read_field(reader))
@@ -94,9 +94,9 @@ def read_size(reader):
         raise ValueError("Kích thước âm.")
     # Trả số byte đã kiểm tra cho nơi gọi hàm.
     return size
-
-
 # Dùng chung cho gửi/nhận tệp: reader đọc dữ liệu, write ghi dữ liệu, size là tổng số byte. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
+
 def transfer(reader, write, size, progress=None):
     # Khởi tạo hai biến: done là số byte đã chuyển, previous là mốc tiến độ trước đó.
     done, previous = 0, 0
@@ -121,8 +121,7 @@ def transfer(reader, write, size, progress=None):
         previous = step
 
 
-# Kiểm tra tên, tìm tên chưa tồn tại và lưu tệp; xóa tệp dở nếu truyền bị lỗi. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
-def receive_file(reader, name, filename, size, log):
+def receive_file(reader, name, filename, size, log, progress=None):
     # getattr lấy hàm kiểm tra tên cấm nếu Python có hỗ trợ; lambda là hàm ngắn dự phòng cho Python cũ.
     reserved = getattr(
         os.path, "isreserved", lambda n: PureWindowsPath(n).is_reserved()
@@ -151,13 +150,13 @@ def receive_file(reader, name, filename, size, log):
         # with bảo đảm đóng tệp sau khối lệnh, kể cả khi có lỗi.
         with output:
             log(f"[*] Đang nhận {path.name} ({size} B) từ {name}...")
-            # Đọc đủ số byte từ kết nối rồi ghi từng khối xuống tệp nhận.
-            transfer(reader, output.write, size)
+            transfer(reader, output.write, size, progress)
     except (OSError, EOFError):
         # Xóa tệp nhận dở để người dùng không nhầm đó là tệp hoàn chỉnh.
         path.unlink()
         raise
     log(f"[*] Đã nhận xong: {path}")
+    return path
 
 
 # ================= THANH VIEN 1: TERMINAL VA NHAP LENH ========================
@@ -168,11 +167,11 @@ def keyboard():
     if os.name == "nt":
         # Thư viện có sẵn trên Windows, hỗ trợ đọc ngay một phím mà không đợi Enter.
         import msvcrt
-
         # Khởi tạo hỗ trợ mã ANSI để xóa dòng đang nhập trên Windows Console.
-        os.system("")
 
+        os.system("")
         # Hàm cục bộ trả một phím; chỉ dùng bên trong phần cấu hình bàn phím. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
         def key():
             # Chờ rồi lấy một ký tự Unicode từ bàn phím, hỗ trợ chữ có dấu.
             ch = msvcrt.getwch()
@@ -184,17 +183,17 @@ def keyboard():
                 return None
             # Trả ký tự vừa đọc cho vòng lặp nhập liệu.
             return ch
-
         # Cấp hàm key cho khối with keyboard(); khi khối with kết thúc, phần dọn dẹp phía sau được chạy.
+
         yield key
     else:
         # Thư viện cấu hình terminal trên Linux/macOS.
         import termios
-
         # Thư viện giúp bật chế độ đọc từng ký tự trên Linux/macOS.
-        import tty
 
+        import tty
         # Lưu thiết lập terminal hiện tại để khôi phục khi thoát.
+
         old = termios.tcgetattr(sys.stdin)
         # Bật chế độ nhận phím ngay, không đợi người dùng nhấn Enter.
         tty.setcbreak(sys.stdin.fileno())
@@ -211,15 +210,15 @@ def keyboard():
                     return None
                 # Trả ký tự vừa đọc cho vòng lặp nhập liệu.
                 return ch
-
             # Cấp hàm key cho khối with keyboard(); khi khối with kết thúc, phần dọn dẹp phía sau được chạy.
+
             yield key
         finally:
             # Khôi phục cấu hình terminal đã lưu, tránh để cửa sổ bị kẹt chế độ đọc từng phím.
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old)
-
-
 # Lớp quản lý màn hình và dòng đang nhập; mỗi đối tượng có bản nháp và khóa riêng.
+
+
 class Terminal:
     # Hàm khởi tạo tự chạy khi tạo một đối tượng; chuẩn bị các biến thuộc đối tượng đó. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
     def __init__(self, prompt=lambda: "> "):
@@ -231,13 +230,13 @@ class Terminal:
         self.typing = False
         # Hàm trả về chuỗi dấu nhắc hiện tại (ví dụ "> ", "[An] > ", hoặc "[Nhóm:An,Bình] > ").
         self.prompt = prompt
-
     # Vẽ lại một dòng nhập sau khi nó bị xóa hoặc có ký tự mới. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def redraw(self):
         # \r đưa con trỏ về đầu dòng, \033[K xóa phần còn lại. In lại dấu nhắc và bản nháp, không xuống dòng; flush=True hiển thị ngay.
         print(f"\r\033[K{self.prompt()}{self.draft}", end="", flush=True)
-
     # In thông báo mà vẫn giữ lại bản nháp người dùng đang gõ. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def log(self, text):
         # Giữ khóa trong khối thụt lề, tự nhả khóa khi ra khỏi khối để tránh nhiều luồng sửa cùng dữ liệu.
         with self.lock:
@@ -247,8 +246,8 @@ class Terminal:
             if self.typing:
                 # Vẽ lại dấu nhắc và nội dung bản nháp.
                 self.redraw()
-
     # Sinh từng dòng người dùng nhập; yield trả một dòng rồi tạm dừng hàm tới lần lấy tiếp. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def lines(self):
         # Nếu đầu vào là pipe hoặc tệp, đọc từng dòng thay vì chờ phím; bộ kiểm thử dùng cách này.
         if not sys.stdin.isatty():
@@ -293,23 +292,24 @@ class Terminal:
                     return
                 # Trả nguyên dòng đã gõ cho chương trình xử lý lệnh hoặc gửi tin.
                 yield self.draft
-
-
 # Chuỗi ba dấu ngoặc kép cho phép viết nhiều dòng; các dòng bên trong là nội dung được in ra terminal.
+
+
 HELP = """Lệnh LAN Chat
   /list                     Xem người đang trực tuyến
   /chat <tên|số>            Chọn 1 người để trò chuyện riêng
   /group <tên1,tên2|all>    Kết nối nhóm (theo tên, số thứ tự hoặc tất cả)
   <nội dung>                Gửi tin nhắn (1-1 hoặc cả nhóm)
-  /send "<đường dẫn>"       Đề nghị gửi tệp (1-1 hoặc cả nhóm)
+  /send "<đường dẫn>"       Gửi tệp qua TCP (1-1 hoặc cả nhóm)
+  /download <số>            Tải tệp đính kèm từ phiên bản cũ
   y / n / Enter             Đồng ý hoặc từ chối khi có lời mời tải tệp
   /leave                    Rời cuộc trò chuyện hoặc nhóm hiện tại
   /status <online|away>     Đổi trạng thái
   /help                     Xem lại các lệnh
   /quit                     Thoát chương trình"""
-
-
 # Lớp Chat gom trạng thái người dùng và các chức năng mạng vào cùng một đối tượng.
+
+
 class Chat:
     # Hàm khởi tạo tự chạy khi tạo một đối tượng; chuẩn bị các biến thuộc đối tượng đó. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
     def __init__(self, name, log):
@@ -323,12 +323,114 @@ class Chat:
         self.unread = defaultdict(list)
         # listed nhớ thứ tự /list gần nhất; partner là tên đối tác chat 1-1, group là tập thành viên nhóm đang kết nối.
         self.listed, self.partner, self.group = [], None, set()
+        self.history_path = None
         # Đánh dấu không còn lời mời chờ trả lời.
         self.offer = None
+        self.receiving = {}
+        self.on_progress = None
         # Hai tín hiệu liên lạc giữa luồng: changed báo đổi trạng thái, stopped báo cần thoát.
         self.changed, self.stopped = threading.Event(), threading.Event()
 
+    def enable_history(self, path):
+        # Mỗi dòng thuộc về một tên đăng nhập. SQLite tự khóa khi hai phiên cùng ghi.
+        self.history_path = path
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY, owner TEXT, room TEXT, sender TEXT,
+                body TEXT, created INTEGER)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS attachments (
+                message_id INTEGER PRIMARY KEY, token TEXT, size INTEGER, saved TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS shares (
+                token TEXT PRIMARY KEY, owner TEXT, recipient TEXT, path TEXT, size INTEGER, modified INTEGER)""")
+            db.execute("CREATE INDEX IF NOT EXISTS by_room ON messages(owner, room, id)")
+
+    def remember(self, room, sender, body):
+        if self.history_path is None:
+            return
+        try:
+            with closing(sqlite3.connect(self.history_path)) as db, db:
+                db.execute("INSERT INTO messages(owner,room,sender,body,created) VALUES (?,?,?,?,?)",
+                           (self.name, json.dumps(room), sender, body, int(time.time())))
+        except sqlite3.Error as exc:
+            self.log(f"[!] Không lưu được lịch sử: {exc}")
+
+    def record_file(self, room, sender, filename, token, size):
+        with closing(sqlite3.connect(self.history_path)) as db, db:
+            row = db.execute("INSERT INTO messages(owner,room,sender,body,created) VALUES (?,?,?,?,?)",
+                             (self.name, json.dumps(room), sender, filename, int(time.time())))
+            db.execute("INSERT INTO attachments(message_id,token,size) VALUES (?,?,?)",
+                       (row.lastrowid, token, size))
+            return row.lastrowid
+
+    def receive_attachment(self, reader, sock, sender):
+        length = read_size(reader)
+        if length > 65536:
+            raise ValueError("Thông tin tệp quá dài.")
+        token, filename, size, members = json.loads(reader.read(length))
+        if (not isinstance(token,str) or len(token)!=48 or not all(c in "0123456789abcdef" for c in token)
+                or not isinstance(filename,str) or not filename.isprintable() or not filename
+                or PureWindowsPath(filename).name != filename or filename in (".","..")
+                or type(size) is not int or not 0 <= size < 2**63 or not isinstance(members,list)
+                or not all(isinstance(n,str) and n.isprintable() for n in members)
+                or (members and not {self.name,sender}.issubset(members))):
+            raise ValueError("Thông tin tệp không hợp lệ.")
+        room = ["group",*sorted(set(members))] if members else ["dm",sender]
+        number = self.record_file(room,sender,filename,token,size)
+        sock.sendall(b"OK|")
+        self.log(f"[*] Tin mới từ {sender}: {filename} ({size} B). Tải bằng /download {number}")
+
+    def serve_file(self, sock, reader, recipient):
+        token = read_field(reader)
+        with closing(sqlite3.connect(self.history_path)) as db:
+            share = db.execute("SELECT path,size,modified FROM shares WHERE token=? AND owner=? AND recipient=?",
+                               (token,self.name,recipient)).fetchone()
+        if not share:
+            sock.sendall(b"NO|")
+            return
+        with open(share[0],"rb") as source:
+            stat = os.fstat(source.fileno())
+            if (stat.st_size,stat.st_mtime_ns) != share[1:]:
+                sock.sendall(b"NO|")
+                return
+            sock.settimeout(30)
+            sock.sendall(fields("DATA",stat.st_size))
+            transfer(source,sock.sendall,stat.st_size)
+
+    def download(self, number):
+        with closing(sqlite3.connect(self.history_path)) as db, db:
+            row = db.execute("""SELECT sender,body,token,size,saved FROM messages JOIN attachments
+                ON message_id=id WHERE id=? AND owner=? AND sender!=owner""",(number,self.name)).fetchone()
+            if not row:
+                raise ValueError("Không tìm thấy tệp đính kèm.")
+            sender,filename,token,size,saved = row
+            if saved and Path(saved).is_file():
+                return saved
+            with self.lock:
+                if sender not in self.peers:
+                    raise ValueError(f"{sender} đang ngoại tuyến.")
+                address = self.peers[sender][0]
+            with socket.create_connection(address,timeout=15) as sock, sock.makefile("rb") as reader:
+                sock.sendall(fields("INTRO",self.name,"FETCH",token))
+                if read_field(reader)!="DATA" or read_size(reader)!=size:
+                    raise ValueError("Tệp không còn khả dụng trên máy gửi.")
+                saved = str(receive_file(reader,sender,filename,size,self.log).resolve())
+            db.execute("UPDATE attachments SET saved=? WHERE message_id=?",(saved,number))
+            return saved
+
+    def file_job(self, function, *args):
+        try:
+            function(*args)
+        except (OSError,EOFError,ValueError,sqlite3.Error) as exc:
+            self.log(f"[!] {exc}")
+
+    def history(self, room, after=0):
+        with closing(sqlite3.connect(self.history_path)) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(row) for row in db.execute(
+                "SELECT id,sender,body,created,token,size,saved FROM messages LEFT JOIN attachments ON message_id=id WHERE owner=? AND room=? AND id>? ORDER BY id LIMIT 200",
+                (self.name, json.dumps(room), after))]
     # Trả về dấu nhắc hiển thị trạng thái trò chuyện hiện tại (đơn, nhóm hoặc mặc định). Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     # ================= THANH VIEN 2: KHAM PHA VA QUAN LY PEER =================
     def prompt(self):
         with self.lock:
@@ -337,8 +439,8 @@ class Chat:
             if self.group:
                 return f"[Nhóm:{','.join(sorted(self.group))}] > "
         return "> "
-
     # Luồng UDP gửi sự hiện diện của mình mỗi 3 giây hoặc ngay khi đổi trạng thái. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def broadcast(self, udp, address, port):
         # Lặp công việc cho tới khi tín hiệu dừng được bật.
         while not self.stopped.is_set():
@@ -350,8 +452,8 @@ class Chat:
                 udp.sendto(f"HELLO|{self.name}|{port}|{self.status}".encode(), address)
             # Chờ tối đa 3 giây; nếu /status bật changed thì thức dậy sớm để phát trạng thái mới.
             self.changed.wait(3)
-
     # Luồng UDP cập nhật người online và loại người không phát presence quá 10 giây. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def discover(self, udp):
         # Lặp công việc cho tới khi tín hiệu dừng được bật.
         while not self.stopped.is_set():
@@ -399,8 +501,8 @@ class Chat:
                     # Đóng và bỏ kết nối chat của người này nếu đang có.
                     self.drop(name)
                     self.log(f"[*] {name} đã ngoại tuyến.")
-
     # Dọn một kết nối chat; expected giúp chỉ dọn đúng socket khi có nhiều luồng hoạt động. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def drop(self, name, expected=None):
         # Giữ khóa trong khối thụt lề, tự nhả khóa khi ra khỏi khối để tránh nhiều luồng sửa cùng dữ liệu.
         with self.lock:
@@ -423,8 +525,8 @@ class Chat:
                 sock.shutdown(socket.SHUT_RDWR)
             # Giải phóng socket và tài nguyên hệ điều hành liên quan.
             sock.close()
-
     # Luồng chờ TCP và tạo luồng nhận cho mỗi kết nối được chấp nhận. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def accept(self, server):
         # Lặp công việc cho tới khi tín hiệu dừng được bật.
         while not self.stopped.is_set():
@@ -435,8 +537,8 @@ class Chat:
                 return
             # Mỗi socket có một luồng nhận riêng để nhiều người có thể gửi tới cùng lúc.
             background(self.receive, sock)
-
     # Đọc khung theo thứ tự và xử lý tin nhắn đơn, tin nhắn nhóm, lời mời nhận tệp hoặc đóng hội thoại. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     # ================= THANH VIEN 3: TCP, CHAT NHOM VA TRUYEN TEP ===============
     def receive(self, sock, name=None):
         # Nếu đã có tên truyền vào thì đây là kết nối mình chủ động mở; ngược lại phải đọc INTRO trước.
@@ -460,54 +562,64 @@ class Chat:
                         if read_field(reader) != name:
                             return
                     # Nhánh nhận một tin nhắn văn bản 1-1.
-                    elif cmd == "MSG":
-                        # Đọc độ dài payload theo byte, không phải số chữ. Tiếng Việt có ký tự tốn nhiều byte UTF-8.
+                    elif cmd in ("MSG", "GRP"):
+                        # Tin nhóm có thêm trường danh sách thành viên trước độ dài payload.
+                        members_label = read_field(reader) if cmd == "GRP" else None
                         size = read_size(reader)
-                        # Bộ đọc có đệm chờ đủ số byte yêu cầu hoặc tới khi socket bị đóng.
+                        # TCP có thể chia một khung thành nhiều gói. Bộ đọc có đệm chờ đủ byte.
                         data = reader.read(size)
-                        # Đối chiếu số byte thực nhận với độ dài đã khai báo để phát hiện mất dữ liệu.
                         if len(data) != size:
                             raise EOFError("Tin nhắn chưa đủ byte.")
-                        # Đổi byte UTF-8 thành chữ; nếu byte lỗi thì thay bằng ký tự thay thế thay vì dừng chương trình.
                         text = data.decode(errors="replace")
-                        # Giữ khóa trong khối thụt lề, tự nhả khóa khi ra khỏi khối để tránh nhiều luồng sửa cùng dữ liệu.
                         with self.lock:
-                            # Đăng ký socket nhận tin nếu chưa có kết nối chat nào cho người này.
+                            # Đăng ký kết nối nhận, để có thể dùng lại khi trả lời.
                             if name not in self.chats:
-                                # Kết nối do người khác mở cần gửi INTRO trước tin trả lời đầu tiên để biết người gửi là ai.
                                 if not outgoing:
-                                    # Gửi tên của mình theo khung INTRO. sendall cố gửi toàn bộ dãy byte, gặp lỗi sẽ báo ngoại lệ.
                                     sock.sendall(fields("INTRO", self.name))
-                                # Lưu socket theo tên người gửi để dùng lại khi trả lời.
                                 self.chats[name] = sock
-                            # Nếu người gửi chính là đối tác đang chat 1-1 thì in trực tiếp.
-                            if self.partner == name:
-                                # Hiển thị trực tiếp tin nhắn của người đang chat.
-                                self.log(f"[{name}] {text}")
+                            if members_label is not None:
+                                room = ["group", *sorted(set(members_label.split(",")))]
+                                self.remember(room, name, text)
+                                self.log(f"[Nhóm ({members_label}) - {name}] {text}")
                             else:
-                                # append thêm tin vào cuối danh sách chưa đọc của người gửi này.
-                                self.unread[name].append(text)
-                                self.log(
-                                    f"[*] Tin mới từ {name} ({len(self.unread[name])} tin chưa đọc)"
-                                )
-                    # Nhánh nhận tin nhắn nhóm: GRP|<danh_sách_thành_viên>|<số_byte>|<nội_dung>
-                    elif cmd == "GRP":
-                        # Đọc danh sách tên các thành viên tham gia nhóm từ header.
-                        members_label = read_field(reader)
-                        # Đọc độ dài payload theo byte và nội dung tin nhắn.
+                                self.remember(["dm", name], name, text)
+                                if self.partner == name:
+                                    self.log(f"[{name}] {text}")
+                                else:
+                                    pending = self.unread[name]
+                                    pending.append(text)
+                                    self.log(f"[*] Tin mới từ {name} ({len(pending)} tin chưa đọc)")
+                    elif not outgoing and cmd in ("ATTACH","FETCH") and self.history_path:
+                        sock.settimeout(30)
+                        if cmd == "ATTACH":
+                            self.receive_attachment(reader,sock,name)
+                        else:
+                            self.serve_file(sock,reader,name)
+                        return
+                    elif cmd == "FILE" and not outgoing:
+                        filename = Path(read_field(reader)).name
                         size = read_size(reader)
-                        data = reader.read(size)
-                        if len(data) != size:
-                            raise EOFError("Tin nhắn nhóm chưa đủ byte.")
-                        text = data.decode(errors="replace")
+                        sock.settimeout(15)
+                        update = self.file_progress(name, filename, "Nhận")
+                        finished = threading.Event()
                         with self.lock:
-                            # Lưu lại socket của người gửi nếu chưa có để có thể phản hồi ngay.
-                            if name not in self.chats:
-                                if not outgoing:
-                                    sock.sendall(fields("INTRO", self.name))
-                                self.chats[name] = sock
-                            # Hiển thị rõ tên nhóm, danh sách thành viên và người gửi tin.
-                            self.log(f"[Nhóm ({members_label}) - {name}] {text}")
+                            if self.stopped.is_set():
+                                return
+                            self.receiving[sock] = finished
+                        update("0%")
+                        try:
+                            receive_file(reader, name, filename, size, self.log,
+                                         lambda n: update(f"{n}%"))
+                            sock.sendall(b"DONE|")
+                        except (OSError, EOFError, ValueError) as exc:
+                            update(f"Lỗi nhận tệp: {exc}")
+                            raise
+                        finally:
+                            with self.lock:
+                                self.receiving.pop(sock, None)
+                                finished.set()
+                        update("100%")
+                        return
                     # Một kết nối nhận riêng gửi lời mời tải tệp; chuyển sang hỏi người dùng rồi kết thúc kết nối đó.
                     elif cmd == "OFFER" and not outgoing:
                         # Đọc tên và dung lượng tệp, hỏi y/N, chỉ nhận nội dung sau khi được đồng ý.
@@ -515,7 +627,7 @@ class Chat:
                         return
                     else:  # BYE hoặc khung chưa được hỗ trợ.
                         return
-        except (EOFError, OSError, ValueError) as exc:
+        except (EOFError, OSError, ValueError, TypeError, sqlite3.Error) as exc:
             # Chỉ báo lỗi khi chương trình còn chạy, tránh in lỗi đóng socket lúc đang thoát.
             if not self.stopped.is_set():
                 self.log(f"[!] Kết nối với {name or 'peer'} đã dừng: {exc}")
@@ -530,8 +642,8 @@ class Chat:
                         self.log(f"[*] {name} đã rời khỏi kết nối nhóm.")
                 # Dọn kết nối này nếu nó vẫn là socket được lưu cho tên người dùng.
                 self.drop(name, sock)
-
     # Hàm dùng chung để mở kết nối TCP tới một peer (nếu chưa có) và trả về địa chỉ (IP, port). Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def connect_peer(self, target):
         with self.lock:
             if target not in self.peers:
@@ -567,26 +679,27 @@ class Chat:
             if target not in self.chats:
                 raise ConnectionError(f"{target} đã ngắt kết nối.")
         return address
-
     # Chọn 1 đối tác bằng tên hoặc số từ /list, mở TCP nếu cần và đọc tin đang chờ. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def select(self, arg):
         # Giữ khóa trong khối thụt lề, tự nhả khóa khi ra khỏi khối để tránh nhiều luồng sửa cùng dữ liệu.
         with self.lock:
-            # Ưu tiên thứ tự /list đã hiện; nếu chưa gọi /list thì dùng thứ tự hiện tại của bảng peer.
-            names = self.listed or list(self.peers)
-            # Nếu đối số toàn chữ số và nằm trong danh sách, xem nó là số thứ tự người dùng.
-            if arg.isdecimal() and 1 <= int(arg) <= len(names):
-                # Python đếm phần tử từ 0, nên số người dùng nhập phải trừ 1 khi tra danh sách.
-                arg = names[int(arg) - 1]
+            if arg.isdecimal():
+                index = int(arg) - 1
+                if not 0 <= index < len(self.listed):
+                    raise ValueError("Số thứ tự không có trong /list gần nhất.")
+                arg = self.listed[index]
             # Từ chối chọn người không nằm trong danh sách online.
             if arg not in self.peers:
-                raise ValueError("Hãy gõ /list rồi chọn /chat <tên|số>.")
+                raise ValueError(f"{arg or 'Người dùng'} chưa trực tuyến. Gõ /list để cập nhật.")
         # Đảm bảo đã có kết nối TCP tới đối tác.
         address = self.connect_peer(arg)
         # Giữ khóa trong khối thụt lề, tự nhả khóa khi ra khỏi khối để tránh nhiều luồng sửa cùng dữ liệu.
         with self.lock:
             # Thoát chế độ nhóm (nếu đang ở nhóm) để chuyển sang chat 1-1.
             self.group.clear()
+            if arg not in self.chats:
+                raise ConnectionError(f"{arg} đã ngắt kết nối.")
             # Đặt tên đối tác hiện tại cho các tin nhắn tiếp theo.
             self.partner = arg
             # Lấy rồi xóa danh sách chưa đọc của người này; [] là kết quả dự phòng nếu chưa có tin.
@@ -597,8 +710,8 @@ class Chat:
             # Hiển thị từng tin chưa đọc theo đúng thứ tự đã nhận.
             for text in pending:
                 self.log(f"[{arg}] {text}")
-
     # Kết nối tới nhiều thành viên cùng lúc theo danh sách tên/số (tên1,tên2,...) hoặc 'all'. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def select_group(self, arg):
         # Chức năng nhóm mới: mở kết nối tới nhiều peer để chat và gửi tệp cùng lúc.
         # Mỗi thành viên trong nhóm vẫn là một kết nối TCP riêng.
@@ -649,8 +762,8 @@ class Chat:
             self.log(
                 f"[*] Đã kết nối nhóm ({len(self.group)} thành viên): {', '.join(sorted(self.group))}"
             )
-
     # Chờ quyết định y/N từ người dùng trước khi cho bên gửi truyền nội dung tệp. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def receive_offer(self, sock, reader, sender):
         # Đọc tên tệp và chỉ giữ phần tên cuối đường dẫn. Nếu tên rỗng thì dùng received_file.
         filename = Path(read_field(reader)).name or "received_file"
@@ -667,6 +780,7 @@ class Chat:
                 # Gửi phản hồi từ chối, bên gửi sẽ dừng trước khi truyền nội dung.
                 sock.sendall(b"NO|")
                 return
+            decision.details = f"{sender} muốn gửi {filename} ({size} B)"
             # Lưu lời mời hiện tại để command() biết câu trả lời y/N thuộc lời mời nào.
             self.offer = decision
             self.log(f"{sender} muốn gửi {filename!r} ({size} B). Tải về? [y/N]")
@@ -693,50 +807,34 @@ class Chat:
         else:
             self.log(f"Đã bỏ qua tệp {filename!r}.")
 
-    # Chạy riêng ở luồng nền: đề nghị gửi, chờ đồng ý, gửi byte rồi chờ xác nhận lưu. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
-    def send_file(self, path, address, recipient=None):
-        who = recipient or "người nhận"
+    def file_progress(self, peer, filename, action):
+        token = secrets.token_hex(8)
+        def update(value):
+            if self.on_progress:
+                self.on_progress(token, peer, filename, action, value)
+            else:
+                self.log(f"{action} {filename} · {peer} · {value}")
+        return update
+
+    def send_file(self, path, address, recipient):
+        update = self.file_progress(recipient, path.name, "Gửi")
         try:
-            # Mở tệp để đọc byte và kết nối TCP riêng, chờ tối đa 10 giây. with dọn cả hai khi xong.
-            with path.open("rb") as source, socket.create_connection(
-                address, timeout=10
-            ) as sock:
+            with path.open("rb") as source, socket.create_connection(address, timeout=15) as sock:
                 # Lấy kích thước theo byte của chính tệp đang mở, kể cả tệp rỗng (0 byte).
                 size = os.fstat(source.fileno()).st_size
-                # Chỉ gửi tên mình, loại OFFER, tên và dung lượng. Đổi | trong tên thành _ để không phá dấu phân cách.
-                sock.sendall(
-                    fields(
-                        "INTRO", self.name, "OFFER", path.name.replace("|", "_"), size
-                    )
-                )
-                self.log(f"Đang chờ {who} đồng ý tải {path.name!r}.")
+                sock.sendall(fields("INTRO", self.name, "FILE", path.name.replace("|", "_"), size))
+                update("0%")
+                transfer(source, sock.sendall, size, lambda n: update(f"{n}%"))
                 # Tạo bộ đọc có đệm để nhận các phản hồi YES/NO và DONE.
                 with sock.makefile("rb") as reader:
-                    # Chờ phản hồi tối đa 50 giây, dài hơn hạn 45 giây phía người nhận.
-                    sock.settimeout(50)
-                    # Nếu không nhận YES thì không truyền nội dung, ghi thông báo rồi rời hàm.
-                    if read_field(reader) != "YES":
-                        self.log(f"{who} không tải {path.name!r}.")
-                        return
-                    # Giới hạn mỗi lần chờ thao tác socket thành 15 giây khi đang truyền dữ liệu.
-                    sock.settimeout(15)
-                    # Đọc tệp từng khối và gửi qua socket. lambda nhận phần trăm n rồi in tiến độ.
-                    transfer(
-                        source,
-                        sock.sendall,
-                        size,
-                        lambda n: self.log(
-                            f"[*] Đang gửi {path.name} tới {who} ... {n}%"
-                        ),
-                    )
                     # Chờ phản hồi lưu xong từ người nhận trước khi báo gửi thành công.
                     if read_field(reader) != "DONE":
                         raise ValueError("Thiếu xác nhận đã lưu tệp.")
-                self.log(f"[*] Đã gửi {path.name} ({size} B) tới {who} ... 100%.")
+                update("100%")
         except (OSError, EOFError, ValueError) as exc:
-            self.log(f"[!] Gửi tệp tới {who} thất bại: {exc}")
-
+            update(f"Lỗi gửi tệp: {exc}")
     # Đầu vào là một dòng chữ; ưu tiên trả lời y/N cho lời mời, rồi xử lý lệnh hoặc tin. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     # ================= THANH VIEN 1: LENH VA DIEU KHIEN UNG DUNG =================
     def command(self, line):
         # Giữ khóa trong khối thụt lề, tự nhả khóa khi ra khỏi khối để tránh nhiều luồng sửa cùng dữ liệu.
@@ -757,6 +855,8 @@ class Chat:
             return
         # Lấy tên lệnh viết thường và đối số; thiếu đối số thì dùng chuỗi rỗng.
         cmd, arg = parts[0].lower(), parts[1] if len(parts) == 2 else ""
+        if arg and cmd in ("/list", "/quit", "/leave", "/help"):
+            raise ValueError(f"{cmd} không nhận đối số. Gõ /help để xem cú pháp.")
         # Các lệnh thiết lập kết nối được xử lý trước khối giữ khóa chung vì việc mở socket có thể mất vài giây.
         if cmd == "/chat":
             # Gọi hàm chọn hoặc kết nối tới người được nhập bằng tên/số.
@@ -782,6 +882,7 @@ class Chat:
                 ]
                 # Ghép các dòng bằng ký tự xuống dòng; danh sách rỗng thì hiện thông báo chưa thấy ai.
                 self.log("\n".join(rows) or "[*] Chưa thấy người dùng nào.")
+                return [(n, addr[0], status) for n,(addr,status,_) in self.peers.items()]
             # Chỉ chấp nhận hai trạng thái được giao thức hỗ trợ.
             elif cmd == "/status" and arg in ("online", "away"):
                 # Lưu trạng thái mới của mình.
@@ -808,8 +909,11 @@ class Chat:
                     self.log(f"[*] Đã rời khỏi nhóm ({', '.join(members)}).")
                 else:
                     self.log("[*] Bạn hiện không ở trong cuộc trò chuyện nào.")
-            # Hiển thị cú pháp cho /help hoặc cho lệnh bắt đầu bằng / mà không được hỗ trợ.
-            elif cmd == "/help" or (cmd.startswith("/") and cmd != "/send"):
+            elif cmd == "/download" and self.history_path:
+                background(self.file_job,self.download,int(arg))
+            elif cmd.startswith("/") and cmd not in ("/send", "/help"):
+                raise ValueError("Lệnh hoặc đối số chưa đúng. Gõ /help để xem cú pháp.")
+            elif cmd == "/help":
                 # In toàn bộ danh sách chức năng đã định nghĩa trong biến HELP.
                 self.log(HELP)
             # Nếu chưa chọn người nhận (1-1) và cũng chưa vào nhóm thì chưa thể chat hoặc gửi tệp.
@@ -828,14 +932,22 @@ class Chat:
                     raise ValueError(f"Không tìm thấy tệp: {filepath}")
                 targets = [name] if name else members
                 for target in targets:
-                    if target in self.peers:
+                    if target not in self.peers:
+                        self.log(f"[!] {target} đã ngoại tuyến.")
+                    else:
                         # Gửi tệp ở luồng riêng để chat không bị chặn.
                         background(
                             self.send_file, filepath, self.peers[target][0], target
                         )
-            elif name:
+            else:
+                self.send_text(line, name, members)
+
+    def send_text(self, line, name, members):
+        # Mã hóa một lần để cả hai loại khung dùng độ dài theo byte.
+        data = line.encode()
+        with self.lock:
+            if name:
                 # Nhánh gửi tin nhắn 1-1: mã hóa nguyên dòng tin nhắn sang byte UTF-8.
-                data = line.encode()
                 try:
                     # Gửi header MSG|số_byte| theo sau là đúng các byte nội dung. Bên nhận dựa vào độ dài để tách tin.
                     self.chats[name].sendall(fields("MSG", len(data)) + data)
@@ -843,10 +955,11 @@ class Chat:
                     # Đóng và bỏ kết nối chat của người này nếu đang có.
                     self.drop(name)
                     raise
+                self.remember(["dm", name], self.name, line)
                 self.log(f"[{self.name}] {line}")
+                return [name]
             else:
                 # Nhánh gửi tin nhắn nhóm: đóng gói khung GRP|<danh_sách_thành_viên>|<số_byte>|<nội_dung>.
-                data = line.encode()
                 label = ",".join([self.name] + members)
                 packet = fields("GRP", label, len(data)) + data
                 sent_to = []
@@ -859,13 +972,16 @@ class Chat:
                     except OSError:
                         self.drop(m)
                 if sent_to:
+                    self.remember(["group", *sorted({self.name, *members})], self.name, line)
                     self.log(f"[Nhóm -> {','.join(sent_to)}] {line}")
                 else:
                     self.log(
                         "[!] Không gửi được tin nhắn nhóm (các thành viên đã ngắt kết nối)."
                     )
 
+                return sent_to
     # Khởi tạo socket, chạy các luồng mạng và xử lý bàn phím tới khi người dùng thoát. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
     def run(self, args, terminal):
         # Tạo listener TCP và socket UDP IPv4. SOCK_DGRAM là UDP; socket mặc định ở đây dùng TCP.
         with socket.socket() as server, socket.socket(
@@ -894,8 +1010,8 @@ class Chat:
             # Lấy cổng TCP thực tế. Nếu cấu hình --port 0, hệ điều hành tự chọn một cổng còn trống.
             port = server.getsockname()[1]
             self.log(f"[*] Đang lắng nghe TCP {port}, quảng bá UDP {args.udp_port}.")
-            # In toàn bộ danh sách chức năng đã định nghĩa trong biến HELP.
-            self.log(HELP)
+            if isinstance(terminal, Terminal):
+                self.log(HELP)
             # Khởi chạy luồng chờ các kết nối TCP mới.
             background(self.accept, server)
             # Khởi chạy luồng quảng bá định kỳ, cho người khác biết cổng TCP của mình.
@@ -919,6 +1035,13 @@ class Chat:
                 # Đánh thức luồng broadcaster để phát trạng thái ngay, hoặc để thoát khi đang dừng.
                 self.changed.set()
                 # Giữ khóa trong khối thụt lề, tự nhả khóa khi ra khỏi khối để tránh nhiều luồng sửa cùng dữ liệu.
+                # Đánh thức luồng nhận và chờ nó dọn tệp dở trước khi thoát.
+                with self.lock:
+                    active = list(self.receiving.items())
+                for sock, finished in active:
+                    with suppress(OSError):
+                        sock.shutdown(socket.SHUT_RDWR)
+                    finished.wait()
                 with self.lock:
                     # Duyệt bản sao của các kết nối vì drop() sẽ xóa phần tử trong bảng gốc.
                     for name, sock in list(self.chats.items()):
@@ -929,23 +1052,31 @@ class Chat:
                         # Đóng và bỏ kết nối chat của người này nếu đang có.
                         self.drop(name)
                 self.log("[*] Tạm biệt!")
-
-
 # Đọc cấu hình từ dòng lệnh, kiểm tra tên và khởi chạy ứng dụng. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
+
+
 # ================= THANH VIEN 1: CAU HINH VA DIEM BAT DAU ====================
 def main():
     # Tạo bộ đọc tham số dòng lệnh; argparse tự cung cấp --help cho cách chạy chương trình.
     parser = argparse.ArgumentParser(description="LAN Chat & File Sharing (P2P)")
-    # --name là tên hiển thị bắt buộc, ví dụ --name An.
-    parser.add_argument("--name", required=True)
-    # --port phải là số nguyên, mặc định 5000. Nhiều phiên trên cùng máy cần cổng khác nhau hoặc dùng 0 để tự chọn.
-    parser.add_argument("--port", type=int, default=5000)
+    parser.add_argument("--name")
+    parser.add_argument("--port", type=int)
     # Cổng tìm người mặc định 9999; các phiên phải dùng cùng cổng UDP để nhận presence của nhau.
     parser.add_argument("--udp-port", type=int, default=9999)
     # Địa chỉ broadcast mặc định dùng để gửi HELLO tới mạng LAN.
     parser.add_argument("--bcast", default="255.255.255.255")
+    parser.add_argument("--ui", action="store_true", help="Mở cửa sổ LAN Chat trên desktop")
     # Đọc tham số từ dòng lệnh và lưu vào args; tham số thiếu/sai được argparse thông báo.
     args = parser.parse_args()
+    desktop = args.ui or getattr(sys, "frozen", False)
+    if args.port is None:
+        args.port = 0 if desktop else 5000
+    if desktop:
+        from lanchat_desktop import launch
+        launch(args, Chat)
+        return
+    if args.name is None:
+        parser.error("Chế độ terminal cần --name <tên>")
     # Bỏ khoảng trắng thừa trước và sau tên.
     name = args.name.strip()
     # Tên phải có nội dung, không chứa dấu phân cách | hay ký tự điều khiển.
@@ -956,12 +1087,15 @@ def main():
     term = Terminal()
     # Tạo đối tượng Chat và gắn dấu nhắc động của Chat vào Terminal.
     chat = Chat(name, term.log)
+    folder = Path.home() / ".lanchat"
+    folder.mkdir(exist_ok=True)
+    chat.enable_history(folder / "history.sqlite3")
     term.prompt = chat.prompt
     # Bắt đầu lắng nghe và xử lý bàn phím.
     chat.run(args, term)
-
-
 # Chỉ chạy main() khi bạn thực thi trực tiếp file này; import từ bài kiểm thử sẽ không tự mở phiên chat.
+
+
 if __name__ == "__main__":
     try:
         # Gọi hàm khởi động chương trình.
