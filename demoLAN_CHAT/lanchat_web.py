@@ -1,13 +1,15 @@
 import argparse
 import json
 import socket
+import sqlite3
 import threading
+import time
 import webbrowser
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 
-from lanchat import Chat, background
+from lanchat_1 import Chat
 
 
 def get_local_ip():
@@ -19,13 +21,36 @@ def get_local_ip():
         return "127.0.0.1"
 
 
-class WebBridge:
-    def __init__(self, chat: Chat, tcp_port: int):
-        self.chat = chat
+class WebChat(Chat):
+    def __init__(self, name: str, tcp_port: int, history_path: Path):
+        super().__init__(name, self.push_log)
         self.tcp_port = tcp_port
         self.ip = get_local_ip()
-        self.lock = threading.Lock()
         self.events = []
+        self.history_path = history_path
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(history_path)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY, owner TEXT, room TEXT, sender TEXT,
+                body TEXT, created INTEGER)""")
+            db.execute("CREATE INDEX IF NOT EXISTS by_room ON messages(owner, room, id)")
+
+    def remember(self, room, sender, body):
+        # Keep the web app's SQLite archive alongside the core's in-memory room history.
+        message_id = super().remember(room, sender, body)
+        try:
+            with closing(sqlite3.connect(self.history_path)) as db, db:
+                db.execute("INSERT INTO messages(owner,room,sender,body,created) VALUES (?,?,?,?,?)",
+                           (self.name, json.dumps(room), sender, body, int(time.time())))
+        except sqlite3.Error as exc:
+            self.log(f"[!] Không lưu được lịch sử: {exc}")
+        return message_id
+
+    def broadcast(self, udp, address, port):
+        # The core supplies the actual listening port here, including for --port 0.
+        with self.lock:
+            self.tcp_port = port
+        super().broadcast(udp, address, port)
 
     def push_log(self, text: str):
         with self.lock:
@@ -34,27 +59,25 @@ class WebBridge:
 
     def get_state(self, since_id: int):
         with self.lock:
-            new_events = [e for e in self.events if e["id"] > since_id]
-            last_id = self.events[-1]["id"] if self.events else since_id
-
-        with self.chat.lock:
+            new_events = self.events[max(0, since_id):]
+            last_id = len(self.events)
             peers = [
                 {"name": name, "ip": addr[0], "port": addr[1], "status": status}
-                for name, (addr, status, _) in self.chat.peers.items()
+                for name, (addr, status, _) in self.peers.items()
             ]
             state = {
-                "me": self.chat.name,
+                "me": self.name,
                 "endpoint": f"{self.ip}:{self.tcp_port}",
-                "status": self.chat.status,
-                "prompt": self.chat.prompt(),
-                "partner": self.chat.partner,
-                "group": sorted(self.chat.group),
+                "status": self.status,
+                "prompt": self.prompt(),
+                "partner": self.partner,
+                "group": sorted(self.group),
                 "peers": peers,
             }
         return {"last_id": last_id, "events": new_events, "state": state}
 
 
-def run_web_server(bridge: WebBridge, html_path: Path, web_port: int):
+def run_web_server(chat: WebChat, html_path: Path, web_port: int):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -86,7 +109,7 @@ def run_web_server(bridge: WebBridge, html_path: Path, web_port: int):
                             since = int(self.path.split("since=")[1].split("&")[0])
                         except ValueError:
                             since = 0
-                    self._send_json(bridge.get_state(since))
+                    self._send_json(chat.get_state(since))
                 else:
                     self._send_bytes(b"Not Found", "text/plain; charset=utf-8", 404)
             except Exception as exc:
@@ -99,51 +122,47 @@ def run_web_server(bridge: WebBridge, html_path: Path, web_port: int):
                 data = json.loads(raw or "{}")
                 line = data.get("line", "")
                 try:
-                    bridge.chat.command(line)
+                    chat.command(line)
                     self._send_json({"ok": True})
                 except (ValueError, OSError) as exc:
-                    bridge.push_log(f"[!] {exc}")
+                    chat.push_log(f"[!] {exc}")
                     self._send_json({"ok": False, "error": str(exc)}, status=400)
             else:
                 self._send_bytes(b"Not Found", "text/plain; charset=utf-8", 404)
 
-    server = ThreadingHTTPServer(("127.0.0.1", web_port), Handler)
-    url = f"http://127.0.0.1:{web_port}"
-    print(f"[*] Giao dien Web dang chay tai: {url}")
-    threading.Timer(0.6, lambda: webbrowser.open(url)).start()
-    server.serve_forever()
+    with ThreadingHTTPServer(("127.0.0.1", web_port), Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}"
+        print(f"[*] Giao dien Web dang chay tai: {url}", flush=True)
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        server.timeout = 0.3
+        while not chat.stopped.is_set():
+            server.handle_request()
 
 
 def main():
     parser = argparse.ArgumentParser(description="LAN Chat Web UI Bridge")
     parser.add_argument("--name", required=True, help="Tên hiển thị của bạn")
-    parser.add_argument("--port", type=int, default=5001, help="Cổng TCP chat P2P")
+    parser.add_argument("--port", type=int, default=0, help="Cổng TCP chat P2P (mặc định tự chọn cổng trống)")
     parser.add_argument("--udp-port", type=int, default=9999, help="Cổng UDP tìm peer")
     parser.add_argument("--bcast", default="255.255.255.255", help="Địa chỉ broadcast")
-    parser.add_argument("--web-port", type=int, default=8081, help="Cổng mở giao diện Web")
+    parser.add_argument("--web-port", type=int, default=0, help="Cổng mở giao diện Web (mặc định tự chọn cổng trống)")
     args = parser.parse_args()
+    name = args.name.strip()
+    if not name or "|" in name or not name.isprintable():
+        parser.error("Tên phải có nội dung và không chứa dấu | hoặc ký tự điều khiển.")
 
     html_file = Path(__file__).resolve().parent / "index.html"
     if not html_file.is_file():
         raise FileNotFoundError(f"Thiếu file {html_file}. Hãy đặt index.html cùng thư mục với lanchat_web.py.")
 
-    bridge_holder = {}
-    chat = Chat(args.name.strip(), lambda msg: bridge_holder["bridge"].push_log(msg))
-    folder = Path.home() / ".lanchat"
-    folder.mkdir(exist_ok=True)
-    chat.enable_history(folder / "history.sqlite3")
-
-    bridge = WebBridge(chat, args.port)
-    bridge_holder["bridge"] = bridge
-
-    background(run_web_server, bridge, html_file, args.web_port)
+    chat = WebChat(name, args.port, Path.home() / ".lanchat" / "history.sqlite3")
 
     class WebTerminal:
         def lines(self):
-            chat.stopped.wait()
+            run_web_server(chat, html_file, args.web_port)
             return iter(())
 
-    chat.run(SimpleNamespace(port=args.port, udp_port=args.udp_port, bcast=args.bcast), WebTerminal())
+    chat.run(args, WebTerminal())
 
 
 if __name__ == "__main__":

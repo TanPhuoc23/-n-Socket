@@ -22,7 +22,6 @@
 # THÀNH VIÊN 3: TCP, chat 1-1/nhóm và gửi/nhận tệp.
 import argparse
 import json
-import sqlite3
 import secrets
 # Nạp os để làm việc với hệ điều hành, loại máy Windows và thông tin tệp.
 
@@ -43,7 +42,7 @@ import time
 
 from collections import defaultdict
 
-from contextlib import closing, contextmanager, suppress
+from contextlib import contextmanager, suppress
 # count() sinh các số 0, 1, 2... để tìm tên tệp chưa bị trùng.
 
 from itertools import count
@@ -199,9 +198,7 @@ HELP = """Lệnh LAN Chat
   /chat <tên|số>            Chọn 1 người để trò chuyện riêng
   /group <tên1,tên2|all>    Kết nối nhóm (theo tên, số thứ tự hoặc tất cả)
   <nội dung>                Gửi tin nhắn (1-1 hoặc cả nhóm)
-  /send "<đường dẫn>"       Gửi tệp qua TCP (1-1 hoặc cả nhóm)
-  /download <số>            Tải tệp đính kèm từ phiên bản cũ
-  y / n / Enter             Đồng ý hoặc từ chối khi có lời mời tải tệp
+  /send "<đường dẫn>"       Gửi tệp qua TCP, bên nhận tự lưu vào downloads
   /leave                    Rời cuộc trò chuyện hoặc nhóm hiện tại
   /status <online|away>     Đổi trạng thái
   /help                     Xem lại các lệnh
@@ -226,7 +223,7 @@ def main():
     args = parser.parse_args()
     desktop = args.ui or getattr(sys, "frozen", False)
     if args.port is None:
-        args.port = 0 if desktop else 5000
+        args.port = 0
     if desktop:
         from lanchat_desktop import launch
         launch(args, Chat)
@@ -243,9 +240,6 @@ def main():
     term = Terminal()
     # Tạo đối tượng Chat và gắn dấu nhắc động của Chat vào Terminal.
     chat = Chat(name, term.log)
-    folder = Path.home() / ".lanchat"
-    folder.mkdir(exist_ok=True)
-    chat.enable_history(folder / "history.sqlite3")
     term.prompt = chat.prompt
     # Bắt đầu lắng nghe và xử lý bàn phím.
     chat.run(args, term)
@@ -267,9 +261,8 @@ class Chat:
         self.unread = defaultdict(list)
         # listed nhớ thứ tự /list gần nhất; partner là tên đối tác chat 1-1, group là tập thành viên nhóm đang kết nối.
         self.listed, self.partner, self.group = [], None, set()
-        self.history_path = None
-        # Đánh dấu không còn lời mời chờ trả lời.
-        self.offer = None
+        self.messages = defaultdict(list)
+        self.message_ids = count(1)
         self.receiving = {}
         self.on_progress = None
         # Hai tín hiệu liên lạc giữa luồng: changed báo đổi trạng thái, stopped báo cần thoát.
@@ -285,50 +278,19 @@ class Chat:
                 return f"[Nhóm:{','.join(sorted(self.group))}] > "
         return "> "
 
-    def enable_history(self, path):
-        # Mỗi dòng thuộc về một tên đăng nhập. SQLite tự khóa khi hai phiên cùng ghi.
-        self.history_path = path
-        with closing(sqlite3.connect(path)) as db, db:
-            db.execute("""CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY, owner TEXT, room TEXT, sender TEXT,
-                body TEXT, created INTEGER)""")
-            db.execute("""CREATE TABLE IF NOT EXISTS attachments (
-                message_id INTEGER PRIMARY KEY, token TEXT, size INTEGER, saved TEXT)""")
-            db.execute("""CREATE TABLE IF NOT EXISTS shares (
-                token TEXT PRIMARY KEY, owner TEXT, recipient TEXT, path TEXT, size INTEGER, modified INTEGER)""")
-            db.execute("CREATE INDEX IF NOT EXISTS by_room ON messages(owner, room, id)")
-
     def remember(self, room, sender, body):
-        if self.history_path is None:
-            return
-        try:
-            with closing(sqlite3.connect(self.history_path)) as db, db:
-                db.execute("INSERT INTO messages(owner,room,sender,body,created) VALUES (?,?,?,?,?)",
-                           (self.name, json.dumps(room), sender, body, int(time.time())))
-        except sqlite3.Error as exc:
-            self.log(f"[!] Không lưu được lịch sử: {exc}")
+        with self.lock:
+            row = dict(id=next(self.message_ids), sender=sender, body=body, created=time.time(),
+                       token=None, size=None, saved=None)
+            self.messages[tuple(room)].append(row)
+            return row["id"]
 
     def history(self, room, after=0):
-        with closing(sqlite3.connect(self.history_path)) as db:
-            db.row_factory = sqlite3.Row
-            return [dict(row) for row in db.execute(
-                "SELECT id,sender,body,created,token,size,saved FROM messages LEFT JOIN attachments ON message_id=id WHERE owner=? AND room=? AND id>? ORDER BY id LIMIT 200",
-                (self.name, json.dumps(room), after))]
-
-    # Đầu vào là một dòng chữ; ưu tiên trả lời y/N cho lời mời, rồi xử lý lệnh hoặc tin. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
-
-    def command(self, line):
-        # Giữ khóa trong khối thụt lề, tự nhả khóa khi ra khỏi khối để tránh nhiều luồng sửa cùng dữ liệu.
         with self.lock:
-            # Khi có lời mời: y đồng ý; n hoặc Enter trống từ chối. Các lệnh và tin khác vẫn xử lý bình thường.
-            if self.offer is not None and line.strip().lower() in ("y", "n", ""):
-                # Lấy lời mời cần trả lời rồi xóa trạng thái chờ để không trả lời trùng.
-                decision, self.offer = self.offer, None
-                # strip bỏ khoảng trắng, lower chuyển thành chữ thường, == trả về True chỉ khi câu trả lời là y.
-                decision.accepted = line.strip().lower() == "y"
-                # Bật tín hiệu để luồng đang wait() thức dậy và đọc lựa chọn.
-                decision.set()
-                return
+            return [row.copy() for row in self.messages.get(tuple(room), ())
+                    if row["id"] > after][:200]
+
+    def command(self, line, attach=False):
         # Bỏ khoảng trắng đầu/cuối rồi tách thành tối đa 2 phần: lệnh và toàn bộ đối số còn lại.
         parts = line.strip().split(maxsplit=1)
         # Nếu chỉ nhấn Enter mà không có lời mời thì bỏ qua dòng rỗng.
@@ -378,6 +340,10 @@ class Chat:
             # Đóng kết nối với đối tác đang chọn hoặc rời khỏi nhóm hiện tại.
             elif cmd == "/leave":
                 if name:
+                    self.messages.pop(("dm", name), None)
+                elif members:
+                    self.messages.pop(("group", *sorted([self.name, *members])), None)
+                if name:
                     with suppress(OSError):
                         self.chats[name].sendall(b"BYE|")
                     self.drop(name)
@@ -390,8 +356,6 @@ class Chat:
                     self.log(f"[*] Đã rời khỏi nhóm ({', '.join(members)}).")
                 else:
                     self.log("[*] Bạn hiện không ở trong cuộc trò chuyện nào.")
-            elif cmd == "/download" and self.history_path:
-                background(self.file_job,self.download,int(arg))
             elif cmd.startswith("/") and cmd not in ("/send", "/help"):
                 raise ValueError("Lệnh hoặc đối số chưa đúng. Gõ /help để xem cú pháp.")
             elif cmd == "/help":
@@ -412,6 +376,8 @@ class Chat:
                 if not filepath.is_file():
                     raise ValueError(f"Không tìm thấy tệp: {filepath}")
                 targets = [name] if name else members
+                if attach and not any(target in self.peers for target in targets):
+                    raise ValueError("Người nhận đang ngoại tuyến.")
                 for target in targets:
                     if target not in self.peers:
                         self.log(f"[!] {target} đã ngoại tuyến.")
@@ -780,45 +746,22 @@ class Chat:
                                     pending = self.unread[name]
                                     pending.append(text)
                                     self.log(f"[*] Tin mới từ {name} ({len(pending)} tin chưa đọc)")
-                    elif not outgoing and cmd in ("ATTACH","FETCH") and self.history_path:
+                    elif not outgoing and cmd == "ATTACH":
                         sock.settimeout(30)
-                        if cmd == "ATTACH":
-                            self.receive_attachment(reader,sock,name)
-                        else:
-                            self.serve_file(sock,reader,name)
+                        self.receive_attachment(reader, sock, name)
                         return
-                    elif cmd == "FILE" and not outgoing:
-                        filename = Path(read_field(reader)).name
+                    elif not outgoing and cmd in ("FILE", "OFFER"):
+                        filename = read_field(reader)
                         size = read_size(reader)
                         sock.settimeout(15)
-                        update = self.file_progress(name, filename, "Nhận")
-                        finished = threading.Event()
-                        with self.lock:
-                            if self.stopped.is_set():
-                                return
-                            self.receiving[sock] = finished
-                        update("0%")
-                        try:
-                            receive_file(reader, name, filename, size, self.log,
-                                         lambda n: update(f"{n}%"))
+                        if cmd == "OFFER":
+                            sock.sendall(b"YES|")
+                        if self.receive_with_progress(sock, reader, name, filename, size):
                             sock.sendall(b"DONE|")
-                        except (OSError, EOFError, ValueError) as exc:
-                            update(f"Lỗi nhận tệp: {exc}")
-                            raise
-                        finally:
-                            with self.lock:
-                                self.receiving.pop(sock, None)
-                                finished.set()
-                        update("100%")
-                        return
-                    # Một kết nối nhận riêng gửi lời mời tải tệp; chuyển sang hỏi người dùng rồi kết thúc kết nối đó.
-                    elif cmd == "OFFER" and not outgoing:
-                        # Đọc tên và dung lượng tệp, hỏi y/N, chỉ nhận nội dung sau khi được đồng ý.
-                        self.receive_offer(sock, reader, name)
                         return
                     else:  # BYE hoặc khung chưa được hỗ trợ.
                         return
-        except (EOFError, OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        except (EOFError, OSError, ValueError, TypeError) as exc:
             # Chỉ báo lỗi khi chương trình còn chạy, tránh in lỗi đóng socket lúc đang thoát.
             if not self.stopped.is_set():
                 self.log(f"[!] Kết nối với {name or 'peer'} đã dừng: {exc}")
@@ -873,50 +816,25 @@ class Chat:
 
                 return sent_to
 
-    # Chờ quyết định y/N từ người dùng trước khi cho bên gửi truyền nội dung tệp. Các tên trong ngoặc là tham số nhận từ nơi gọi hàm.
-
-    def receive_offer(self, sock, reader, sender):
-        # Đọc tên tệp và chỉ giữ phần tên cuối đường dẫn. Nếu tên rỗng thì dùng received_file.
-        filename = Path(read_field(reader)).name or "received_file"
-        # Đọc độ dài payload theo byte, không phải số chữ. Tiếng Việt có ký tự tốn nhiều byte UTF-8.
-        size = read_size(reader)
-        # Tạo tín hiệu để luồng nhận tệp chờ câu trả lời từ luồng nhập lệnh.
-        decision = threading.Event()
-        # Mặc định từ chối. accepted là thuộc tính bổ sung để giữ lựa chọn y/N.
-        decision.accepted = False
-        # Giữ khóa trong khối thụt lề, tự nhả khóa khi ra khỏi khối để tránh nhiều luồng sửa cùng dữ liệu.
+    def receive_with_progress(self, sock, reader, sender, filename, size):
+        update = self.file_progress(sender, filename, "Nhận")
+        finished = threading.Event()
         with self.lock:
-            # Từ chối thêm lời mời nếu đã có một lời mời đang chờ hoặc chương trình đang thoát.
-            if self.offer is not None or self.stopped.is_set():
-                # Gửi phản hồi từ chối, bên gửi sẽ dừng trước khi truyền nội dung.
-                sock.sendall(b"NO|")
+            if self.stopped.is_set():
                 return
-            decision.details = f"{sender} muốn gửi {filename} ({size} B)"
-            # Lưu lời mời hiện tại để command() biết câu trả lời y/N thuộc lời mời nào.
-            self.offer = decision
-            self.log(f"{sender} muốn gửi {filename!r} ({size} B). Tải về? [y/N]")
-        # Chờ trả lời tối đa 45 giây trên luồng nhận tệp; luồng bàn phím và chat vẫn hoạt động.
-        decision.wait(45)
-        # Giữ khóa trong khối thụt lề, tự nhả khóa khi ra khỏi khối để tránh nhiều luồng sửa cùng dữ liệu.
-        with self.lock:
-            # Nếu lời mời này vẫn đang chờ khi hết thời gian thì xóa nó.
-            if self.offer is decision:
-                # Đánh dấu không còn lời mời chờ trả lời.
-                self.offer = None
-            # Lấy lựa chọn đã lưu, vẫn là False nếu người dùng chưa đồng ý.
-            accepted = decision.accepted
-        # Gửi YES khi được chấp thuận, ngược lại gửi NO. Chưa có byte nội dung tệp nào được tải ở bước này.
-        sock.sendall(b"YES|" if accepted else b"NO|")
-        # Chỉ đi vào phần tải và ghi tệp nếu người nhận đã gõ y.
-        if accepted:
-            # Giới hạn mỗi lần chờ thao tác socket thành 15 giây khi đang truyền dữ liệu.
-            sock.settimeout(15)
-            # Nhận đủ nội dung và lưu tệp. Nếu lỗi, hàm dọn tệp nhận dở rồi báo ngoại lệ.
-            receive_file(reader, sender, filename, size, self.log)
-            # Báo bên gửi rằng ứng dụng đã lưu xong tệp, khác với chỉ gửi hết byte lên mạng.
-            sock.sendall(b"DONE|")
-        else:
-            self.log(f"Đã bỏ qua tệp {filename!r}.")
+            self.receiving[sock] = finished
+        try:
+            update("0%")
+            saved = receive_file(reader, sender, filename, size, self.log, lambda n: update(f"{n}%"))
+            update("100%")
+            return saved
+        except (OSError, EOFError, ValueError) as exc:
+            update(f"Lỗi nhận tệp: {exc}")
+            raise
+        finally:
+            with self.lock:
+                self.receiving.pop(sock, None)
+                finished.set()
 
     def file_progress(self, peer, filename, action):
         token = secrets.token_hex(8)
@@ -936,7 +854,6 @@ class Chat:
                 sock.sendall(fields("INTRO", self.name, "FILE", path.name.replace("|", "_"), size))
                 update("0%")
                 transfer(source, sock.sendall, size, lambda n: update(f"{n}%"))
-                # Tạo bộ đọc có đệm để nhận các phản hồi YES/NO và DONE.
                 with sock.makefile("rb") as reader:
                     # Chờ phản hồi lưu xong từ người nhận trước khi báo gửi thành công.
                     if read_field(reader) != "DONE":
@@ -944,14 +861,6 @@ class Chat:
                 update("100%")
         except (OSError, EOFError, ValueError) as exc:
             update(f"Lỗi gửi tệp: {exc}")
-
-    def record_file(self, room, sender, filename, token, size):
-        with closing(sqlite3.connect(self.history_path)) as db, db:
-            row = db.execute("INSERT INTO messages(owner,room,sender,body,created) VALUES (?,?,?,?,?)",
-                             (self.name, json.dumps(room), sender, filename, int(time.time())))
-            db.execute("INSERT INTO attachments(message_id,token,size) VALUES (?,?,?)",
-                       (row.lastrowid, token, size))
-            return row.lastrowid
 
     def receive_attachment(self, reader, sock, sender):
         length = read_size(reader)
@@ -965,54 +874,17 @@ class Chat:
                 or not all(isinstance(n,str) and n.isprintable() for n in members)
                 or (members and not {self.name,sender}.issubset(members))):
             raise ValueError("Thông tin tệp không hợp lệ.")
-        room = ["group",*sorted(set(members))] if members else ["dm",sender]
-        number = self.record_file(room,sender,filename,token,size)
+        # Máy gửi phiên bản cũ vẫn dùng ATTACH; lấy nội dung ngay trên kết nối riêng.
+        with self.lock:
+            peer = self.peers.get(sender)
+        if peer is None or peer[0][0] != sock.getpeername()[0]:
+            raise ValueError(f"Không tìm thấy địa chỉ TCP của {sender}.")
         sock.sendall(b"OK|")
-        self.log(f"[*] Tin mới từ {sender}: {filename} ({size} B). Tải bằng /download {number}")
-
-    def serve_file(self, sock, reader, recipient):
-        token = read_field(reader)
-        with closing(sqlite3.connect(self.history_path)) as db:
-            share = db.execute("SELECT path,size,modified FROM shares WHERE token=? AND owner=? AND recipient=?",
-                               (token,self.name,recipient)).fetchone()
-        if not share:
-            sock.sendall(b"NO|")
-            return
-        with open(share[0],"rb") as source:
-            stat = os.fstat(source.fileno())
-            if (stat.st_size,stat.st_mtime_ns) != share[1:]:
-                sock.sendall(b"NO|")
-                return
-            sock.settimeout(30)
-            sock.sendall(fields("DATA",stat.st_size))
-            transfer(source,sock.sendall,stat.st_size)
-
-    def download(self, number):
-        with closing(sqlite3.connect(self.history_path)) as db, db:
-            row = db.execute("""SELECT sender,body,token,size,saved FROM messages JOIN attachments
-                ON message_id=id WHERE id=? AND owner=? AND sender!=owner""",(number,self.name)).fetchone()
-            if not row:
-                raise ValueError("Không tìm thấy tệp đính kèm.")
-            sender,filename,token,size,saved = row
-            if saved and Path(saved).is_file():
-                return saved
-            with self.lock:
-                if sender not in self.peers:
-                    raise ValueError(f"{sender} đang ngoại tuyến.")
-                address = self.peers[sender][0]
-            with socket.create_connection(address,timeout=15) as sock, sock.makefile("rb") as reader:
-                sock.sendall(fields("INTRO",self.name,"FETCH",token))
-                if read_field(reader)!="DATA" or read_size(reader)!=size:
-                    raise ValueError("Tệp không còn khả dụng trên máy gửi.")
-                saved = str(receive_file(reader,sender,filename,size,self.log).resolve())
-            db.execute("UPDATE attachments SET saved=? WHERE message_id=?",(saved,number))
-            return saved
-
-    def file_job(self, function, *args):
-        try:
-            function(*args)
-        except (OSError,EOFError,ValueError,sqlite3.Error) as exc:
-            self.log(f"[!] {exc}")
+        with socket.create_connection(peer[0], timeout=15) as download, download.makefile("rb") as data:
+            download.sendall(fields("INTRO", self.name, "FETCH", token))
+            if read_field(data) != "DATA" or read_size(data) != size:
+                raise ValueError("Tệp không còn khả dụng trên máy gửi.")
+            self.receive_with_progress(download, data, sender, filename, size)
 
 
 # Hàm dùng chung cho TCP và các luồng nền.
@@ -1076,14 +948,11 @@ def transfer(reader, write, size, progress=None):
         write(block)
         # Cộng độ dài khối vừa chuyển vào tổng số byte đã xong.
         done += len(block)
-        # // là chia lấy phần nguyên. Nhân 4 để chia tiến độ thành các mốc 25%, 50%, 75%, 100%.
-        step = done * 4 // size
-        # Chỉ gọi thông báo nếu có hàm progress và vừa vượt một mốc mới dưới 100%.
-        if progress and previous < step < 4:
-            # Truyền phần trăm hiện tại cho hàm hiển thị tiến độ.
-            progress(step * 25)
-        # Ghi nhớ mốc đã đạt để không in lặp cùng tiến độ ở lần đọc kế tiếp.
-        previous = step
+        percent = done * 100 // size
+        # Giảm số lần cập nhật; 100% chỉ được báo sau khi lưu hoặc nhận xác nhận.
+        if progress and previous + 5 <= percent < 100:
+            progress(percent)
+            previous = percent
 
 
 def receive_file(reader, name, filename, size, log, progress=None):
@@ -1092,9 +961,12 @@ def receive_file(reader, name, filename, size, log, progress=None):
         os.path, "isreserved", lambda n: PureWindowsPath(n).is_reserved()
     )
     # Kiểm tra tên nguy hiểm: . và .. chỉ thư mục; trên Windows còn loại tên cấm, dấu : và dấu chấm/khoảng trắng cuối tên.
-    if filename in (".", "..") or (
-        os.name == "nt"
-        and (":" in filename or filename.rstrip(" .") != filename or reserved(filename))
+    if (
+        not filename.isprintable()
+        or PureWindowsPath(filename).name != filename
+        or filename in (".", "..")
+        or (os.name == "nt"
+            and (":" in filename or filename.rstrip(" .") != filename or reserved(filename)))
     ):
         raise ValueError("Tên tệp không hợp lệ.")
     # Dấu / của Path ghép thư mục downloads với tên tệp, không phải phép chia số.

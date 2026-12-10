@@ -226,15 +226,17 @@
     const statusTextEl = document.getElementById('status-text');
 
     let lastEventId = 0;
+    let polling = false;
     let myName = 'Me';
-    let peerIpMap = {};
+    const peerIpMap = new Map();
     let messages = [];
 
     function escapeHtml(str) {
       return String(str)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
     }
 
     function formatTime() {
@@ -281,7 +283,7 @@
             id: Date.now() + Math.random(),
             type: 'peer',
             sender: `${sender} • Nhóm(${grpMatch[1]})`,
-            ip: peerIpMap[sender] || 'LAN',
+            ip: peerIpMap.get(sender) || 'LAN',
             time,
             text: body
           };
@@ -292,13 +294,13 @@
           id: Date.now() + Math.random(),
           type: 'peer',
           sender: tag,
-          ip: peerIpMap[tag] || 'LAN',
+          ip: peerIpMap.get(tag) || 'LAN',
           time,
           text: body
         };
       }
 
-      // Tất cả nội dung còn lại (HELP, danh sách /list, thông báo lời mời file...) gán nhãn [Bot]
+      // Hướng dẫn, danh sách peer và tiến độ truyền tệp đều là thông báo hệ thống.
       return {
         id: Date.now() + Math.random(),
         type: 'bot',
@@ -371,13 +373,13 @@
       promptLabel.textContent = state.prompt;
 
       const currentSelection = senderFilter.value;
-      peerIpMap = {};
+      peerIpMap.clear();
       let optionsHtml = `<option value="all">Sender: All Peers</option>
                          <option value="me">Me (${escapeHtml(state.me)})</option>
                          <option value="bot">[Bot]</option>`;
 
       state.peers.forEach((p) => {
-        peerIpMap[p.name] = `${p.ip}:${p.port}`;
+        peerIpMap.set(p.name, `${p.ip}:${p.port}`);
         optionsHtml += `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)} (${p.ip}) [${p.status}]</option>`;
       });
       senderFilter.innerHTML = optionsHtml;
@@ -397,16 +399,18 @@
               <div class="text-slate-300 font-semibold">${escapeHtml(p.name)}</div>
               <div class="text-slate-500 mt-0.5">${escapeHtml(p.ip)}:${p.port}</div>
             </div>
-            <button type="button" onclick="sendCommand('/chat ${escapeHtml(p.name)}', true)" class="px-2 py-1 rounded bg-blue-600/20 border border-blue-500/40 text-blue-300 hover:bg-blue-600/30">Chat</button>
+            <button type="button" data-chat-peer="${escapeHtml(p.name)}" class="px-2 py-1 rounded bg-blue-600/20 border border-blue-500/40 text-blue-300 hover:bg-blue-600/30">Chat</button>
           </div>
         `).join('');
       }
     }
 
     async function pollServer() {
+      if (polling) return;
+      polling = true;
       try {
         const res = await fetch(`/api/poll?since=${lastEventId}`);
-        if (!res.ok) return;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
 
         syncState(data.state);
@@ -422,13 +426,14 @@
         statusTextEl.textContent = 'Disconnected';
         statusTextEl.className = 'font-medium text-rose-400';
         statusDotEl.className = 'w-2 h-2 rounded-full bg-rose-500';
+      } finally {
+        polling = false;
       }
     }
 
-    async function sendCommand(line, echoCommand = false) {
-      const trimmed = line.trim();
-      // Hiển thị ngay lệnh người dùng vừa gõ (ví dụ /list, /chat Phuoc, y, n) lên màn hình
-      if (echoCommand || trimmed.startsWith('/') || ['y', 'n'].includes(trimmed.toLowerCase())) {
+    async function sendCommand(line) {
+      // Tin nhắn thông thường được hiển thị khi lõi chat báo đã gửi.
+      if (line.trim().startsWith('/')) {
         messages.push({
           id: Date.now() + Math.random(),
           type: 'me',
@@ -452,7 +457,7 @@
     terminalForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const raw = terminalInput.value;
-      if (!raw.trim() && !raw) return;
+      if (!raw.trim()) return;
       terminalInput.value = '';
 
       if (raw.trim().toLowerCase() === '/clear') {
@@ -461,7 +466,7 @@
         return;
       }
 
-      await sendCommand(raw, false);
+      await sendCommand(raw);
     });
 
     clearBtn.addEventListener('click', () => {
@@ -475,10 +480,15 @@
       telemetrySlot.classList.toggle('flex');
     });
 
-    listPeersBtn.addEventListener('click', () => sendCommand('/list', true));
+    listPeersBtn.addEventListener('click', () => sendCommand('/list'));
+
+    telemetryPeers.addEventListener('click', (e) => {
+      const button = e.target.closest('button[data-chat-peer]');
+      if (button) sendCommand(`/chat ${button.dataset.chatPeer}`);
+    });
 
     document.querySelectorAll('.quick-cmd').forEach((btn) => {
-      btn.addEventListener('click', () => sendCommand(btn.dataset.cmd, true));
+      btn.addEventListener('click', () => sendCommand(btn.dataset.cmd));
     });
 
     [senderFilter, typeFilter].forEach(el => el.addEventListener('change', renderMessages));
