@@ -42,6 +42,28 @@ import uuid
 CHUNK_SIZE = 65536         # 64 KB mỗi khối đọc/ghi tệp (gửi tệp hàng GB chỉ tốn ~64 KB RAM)
 MAX_MSG_BYTES = 1024 * 1024  # Giới hạn an toàn 1 MB cho mỗi tin nhắn văn bản
 FILE_TIMEOUT = 30.0        # Quá 30s không có thêm byte nào khi đang nhận khung/tệp -> báo lỗi
+FILE_ACK_OK = b"FILE_ACK|OK|"
+
+
+def wait_file_ack(sock, timeout=5.0):
+    """Chỉ báo thành công khi máy nhận xác nhận đã lưu tệp xuống đĩa."""
+    # TCP có thể chia câu trả lời thành nhiều lần recv. Tính thời gian cho cả câu.
+    deadline = time.monotonic() + timeout
+    reply = b""
+    while reply != FILE_ACK_OK:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Hết thời gian chờ xác nhận lưu tệp.")
+        sock.settimeout(remaining)
+        try:
+            chunk = sock.recv(len(FILE_ACK_OK) - len(reply))
+        except socket.timeout as exc:
+            raise TimeoutError("Hết thời gian chờ xác nhận lưu tệp.") from exc
+        if not chunk:
+            raise EOFError("Bên nhận đã ngắt kết nối trước khi xác nhận lưu tệp.")
+        reply += chunk
+        if not FILE_ACK_OK.startswith(reply):
+            raise ValueError("Bên nhận không xác nhận lưu tệp thành công.")
 
 
 def safe_filename(raw):
@@ -159,6 +181,7 @@ class TcpService:
         self.downloads_dir = downloads_dir
         self.auto_port = auto_port
         self._server = None
+        self._file_receivers = set()  # Các luồng đang ghi tệp tạm, dùng khi /quit
         self._file_lock = threading.Lock()  # Chống 2 luồng nhận tệp cùng chọn trùng tên trong downloads/
         self._local_closed = set()          # Đánh dấu socket do chính ta đóng (/leave, /quit) để không báo lỗi giả
 
@@ -174,19 +197,25 @@ class TcpService:
     def start(self):
         """Mở socket TCP server (`AF_INET`, `SOCK_STREAM`), bind cổng (tự dò nếu bận) và lắng nghe."""
         os.makedirs(self.downloads_dir, exist_ok=True)
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # Tránh lỗi TIME_WAIT khi khởi động lại ngay
-        ports = range(self.tcp_port, self.tcp_port + 100) if self.auto_port else [self.tcp_port]
-        for p in ports:
+        # Windows cho phép hai tiến trình cùng chiếm cổng nếu dùng SO_REUSEADDR.
+        # Mỗi phiên cần một cổng TCP riêng để UDP phân biệt người dùng trên cùng máy.
+        last_port = min(self.tcp_port + 99, 65535) if self.auto_port else self.tcp_port
+        for port in range(self.tcp_port, last_port + 1):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                srv.bind(("", p))
-                self.tcp_port = srv.getsockname()[1]
-                self.state.my_tcp_port = self.tcp_port  # Cập nhật cổng thật để UDP phát đúng cổng
+                if os.name == "nt":
+                    srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                else:
+                    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("", port))
+                srv.listen(32)
                 break
             except OSError:
-                if p == ports[-1]:
+                srv.close()
+                if port == last_port:
                     raise
-        srv.listen(32)       # Hàng đợi backlog 32 kết nối chờ accept
+        self.tcp_port = srv.getsockname()[1]
+        self.state.my_tcp_port = self.tcp_port  # Dùng cổng thật trong gói HELLO
         srv.settimeout(1.0)  # Timeout 1s để không kẹt khi /quit
         self._server = srv
         threading.Thread(target=self._acceptor, name="tcp-acceptor", daemon=True).start()
@@ -194,7 +223,9 @@ class TcpService:
 
     def stop(self):
         """Gửi khung `BYE|` đóng toàn bộ phiên chat đang mở và tắt socket lắng nghe."""
+        self.state.stop_event.set()
         with self.state.lock:
+            receivers = list(self._file_receivers)
             socks = list(self.state.chat_socks.items())
             self.state.chat_socks.clear()
             self.state.partner = None
@@ -209,6 +240,11 @@ class TcpService:
             self._close(sock)
         if self._server:
             self._close(self._server)
+
+        # recv có timeout 1 giây. Đợi luồng nhận thấy cờ dừng và xóa tệp .part.
+        # Phải nhả state.lock trước khi join vì luồng nhận cũng cần khóa này.
+        for receiver in receivers:
+            receiver.join()
 
     def _acceptor(self):
         """[LUỒNG TCP ACCEPTOR]: Chấp nhận kết nối đến và giao mỗi kết nối cho 1 luồng receiver riêng."""
@@ -303,7 +339,16 @@ class TcpService:
                     fsize = int(reader.read_field())
                     if fsize < 0:
                         raise ValueError("Kích thước tệp không hợp lệ.")
-                    self._recv_file(reader, sock, pn, fname, fsize)
+                    receiver = threading.current_thread()
+                    with self.state.lock:
+                        if self.state.stop_event.is_set():
+                            break
+                        self._file_receivers.add(receiver)
+                    try:
+                        self._recv_file(reader, sock, pn, fname, fsize)
+                    finally:
+                        with self.state.lock:
+                            self._file_receivers.discard(receiver)
                     if not is_chat:  # Kết nối truyền tệp chuyên dụng -> đóng sạch sau khi nhận xong
                         graceful = True
                         break
@@ -375,7 +420,7 @@ class TcpService:
                     dest, idx = os.path.join(self.downloads_dir, f"{stem} ({idx}){ext}"), idx + 1
                 os.replace(part, dest)
             try:
-                sock.sendall(b"FILE_ACK|OK|")
+                sock.sendall(FILE_ACK_OK)
             except OSError:
                 pass
             self.state.output(f"[*] Đã nhận '{name}' từ {sender} ({fmt_size(fsize)}) {progress_bar(fsize, fsize)} Hoàn tất -> {dest}")
@@ -535,11 +580,7 @@ class TcpService:
                         if pct - last_pct >= 25 and pct < 100:
                             last_pct = pct
                             self.state.output(f"[*] Đang gửi {fname} ({fmt_size(fsize)}) {progress_bar(sent, fsize)}")
-            sock.settimeout(5.0)
-            try:
-                StreamReader(sock, self.state.stop_event).read_type()  # Đợi FILE_ACK từ bên nhận
-            except Exception:
-                pass
+            wait_file_ack(sock)
             self.state.output(f"[*] Đang gửi {fname} ({fmt_size(fsize)}) {progress_bar(fsize, fsize)} Hoàn tất.")
         except Exception as exc:
             self.state.output(f"[!] Gửi tệp '{fname}' đến {peer['name']} thất bại: {exc}")

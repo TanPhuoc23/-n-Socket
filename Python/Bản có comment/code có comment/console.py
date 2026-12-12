@@ -87,7 +87,7 @@ class SharedState:
         self.my_groups = set()   # Các nhóm chat bản thân đã tham gia
         self.group = None        # Tên nhóm đang mở khung chat hiện tại
         self.group_unread = {}   # {group_name: [(sender, text), ...]} — tin chưa đọc theo nhóm
-        self._last_peers = []    # Bản chụp thứ tự /list gần nhất (cho `/chat <số>`)
+        self._last_peers = None  # None khi chưa /list, [] khi đã /list nhưng không có ai (cho `/chat <số>`)
         self._last_groups = []   # Bản chụp thứ tự /group gần nhất (cho `/group <số>`)
         self._output_fn = output_fn
 
@@ -133,7 +133,10 @@ class SharedState:
         with self.lock:
             if q.isdigit():
                 idx = int(q)
-                keys = self._last_peers or [p["key"] for p in sorted(self.peers.values(), key=lambda p: p["name"].lower())]
+                # UDP có thể vừa phát hiện người mới. Chỉ dùng số đã in ra màn hình.
+                keys = self._last_peers
+                if keys is None:
+                    return None, "Hãy gõ /list trước khi chọn người bằng số."
                 if not (1 <= idx <= len(keys)):
                     return None, f"Số thứ tự {idx} không hợp lệ. Gõ /list để kiểm tra."
                 peer = self.peers.get(keys[idx - 1])

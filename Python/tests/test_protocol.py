@@ -5,7 +5,7 @@ import threading
 import unittest
 
 from console import SharedState
-from tcp import StreamReader, fmt_size, progress_bar, safe_filename
+from tcp import StreamReader, fmt_size, progress_bar, safe_filename, wait_file_ack
 from udp import decode_udp, encode_hello
 
 
@@ -16,6 +16,9 @@ class FakeFragmentedSocket:
         self._payload = payload
         self._pos = 0
         self._step = step
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
 
     def recv(self, max_bytes):
         if self._pos >= len(self._payload):
@@ -143,6 +146,20 @@ class TestProtocol(unittest.TestCase):
         client.close()
         conn.close()
         server.close()
+
+    def test_file_ack_requires_complete_ok(self):
+        """Xác nhận có thể tách thành từng byte, nhưng phải đủ cả loại và trạng thái."""
+        wait_file_ack(FakeFragmentedSocket(b"FILE_ACK|OK|"))
+        for reply in (b"", b"FILE_ACK|OK", b"FILE_ACK|ERROR|", b"BYE|"):
+            with self.subTest(reply=reply), self.assertRaises((EOFError, ValueError)):
+                wait_file_ack(FakeFragmentedSocket(reply))
+
+    def test_file_ack_timeout(self):
+        sender, receiver = socket.socketpair()
+        with sender, receiver:
+            receiver.sendall(b"FILE_ACK|")
+            with self.assertRaises(TimeoutError):
+                wait_file_ack(sender, timeout=0.1)
 
     def test_helpers(self):
         self.assertEqual(fmt_size(500), "500 B")

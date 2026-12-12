@@ -20,21 +20,23 @@
   - Gửi/nhận tin nhắn nhóm tin cậy qua TCP (`GMSG`), hỗ trợ lưu tin chưa đọc theo từng nhóm và gửi tệp song song tới tất cả thành viên trực tuyến trong nhóm.
 - **Truyền tệp song song không chặn chat (TCP):**
   - Mỗi lần gửi tệp chạy trong **luồng riêng** (`File sender`) trên một kết nối TCP độc lập, hiển thị thanh tiến độ phần trăm và lưu tệp nhận vào thư mục `downloads/` (tự động đổi tên khi trùng, chống tấn công path traversal).
-  - Tự động xóa tệp nhận dở (`.part`) và báo lỗi rõ ràng nếu quá trình truyền bị gián đoạn.
+  - Máy gửi chỉ báo hoàn tất khi nhận đủ `FILE_ACK|OK|` trong 5 giây sau khi gửi hết dữ liệu. Nếu mất xác nhận, kiểm tra thư mục bên nhận trước khi gửi lại.
+  - Nếu mất kết nối, chương trình xóa tệp nhận dở (`.part`). Khi bạn gõ `/quit`, chương trình chờ dọn xong các tệp này mới thoát.
 
 ---
 
 ## 2. Cấu trúc thư mục
 
 ```text
-.
-├── lanchat.py                      # Điểm vào chính (CLI entry point)
-├── udp.py                          # Thành viên 1: UDP broadcaster (3s), listener (timeout 10s), đồng bộ nhóm
-├── tcp.py                          # Thành viên 2: Đóng khung StreamReader, TCP chat 1-1/nhóm, truyền tệp 64 KB
-├── console.py                      # Thành viên 3: Dữ liệu chung SharedState (RLock), 9 lệnh CLI, prompt_toolkit
+Python/
+├── code/
+│   ├── lanchat.py                  # Khởi chạy ứng dụng
+│   ├── udp.py                      # Thành viên 1 phụ trách phát hiện người dùng và đồng bộ nhóm
+│   ├── tcp.py                      # Thành viên 2 phụ trách trò chuyện và truyền tệp
+│   └── console.py                  # Thành viên 3 phụ trách trạng thái dùng chung và giao diện dòng lệnh
 ├── requirements.txt                # Danh sách thư viện phụ thuộc (prompt_toolkit)
 ├── README.md                       # Tài liệu hướng dẫn cài đặt, chạy và kiểm thử
-├── README.docx                     # Bản Word của tài liệu README
+├── Phân tích các tiêu chí chấm điểm.docx
 ├── tests/
 │   ├── test_protocol.py            # Kiểm thử đóng khung, partial recv 1 byte, path traversal
 │   ├── test_discovery.py           # Kiểm thử phát hiện UDP, đổi trạng thái, timeout, đa card mạng
@@ -43,7 +45,9 @@
 │   ├── BAO_CAO_DO_AN.md            # Báo cáo đồ án đầy đủ (5–10 trang khi xuất Word/PDF)
 │   ├── HUONG_DAN_WIRESHARK.md      # Hướng dẫn bắt & giải thích gói UDP broadcast và TCP 3-way handshake
 │   └── KICH_BAN_DEMO_10_PHUT.md    # Kịch bản demo trực tiếp 10 phút trên ≥ 2 máy tính
-└── bản có comment/                 # Bản mã nguồn có chú thích học tập + 3 tài liệu ôn vấn đáp cho 3 thành viên
+└── Bản có comment/
+    ├── code có comment/            # Bốn file Python cùng chức năng, có chú thích chi tiết
+    └── *.md                        # Hướng dẫn học code và ôn vấn đáp
 ```
 
 ---
@@ -53,38 +57,43 @@
 - **Python:** phiên bản `3.10` trở lên (đã kiểm thử trên Python `3.13.6` Windows).
 - **Thư viện ngoài:** chỉ cần `prompt_toolkit` cho giao diện console không gián đoạn (tầng mạng sử dụng 100% module `socket` và `threading` gốc của Python).
 
-Cài đặt thư viện phụ thuộc:
+Từ thư mục gốc của repo, mở PowerShell và chạy hai lệnh sau. Chỉ cần cài thư viện một lần cho môi trường Python đang dùng.
 
 ```powershell
-# Trên Windows (dùng py launcher hoặc python)
+Set-Location .\Python
 py -m pip install -r requirements.txt
-
-# Hoặc trên Linux/macOS / Windows đã cấu hình PATH python
-pip install -r requirements.txt
 ```
+
+Các lệnh ở mục 4 và 6 bắt đầu trong thư mục `Python`. Khi mở cửa sổ mới từ thư mục gốc của repo, hãy chạy lại `Set-Location .\Python`.
 
 ---
 
 ## 4. Hướng dẫn chạy chương trình
+
+Các ví dụ dùng bản thường. Để chạy bản có chú thích, thay `code/lanchat.py` bằng `"Bản có comment/code có comment/lanchat.py"` như trong lệnh sau.
+
+```powershell
+py "Bản có comment/code có comment/lanchat.py" --name An
+```
 
 ### 4.1. Chạy trên 2 máy tính trở lên trong cùng mạng LAN / Wi-Fi
 
 Trên **Máy 1 (Quân)**:
 
 ```powershell
-py lanchat.py --name Quan
+py code/lanchat.py --name Quan
 ```
 
 Trên **Máy 2 (Minh)**:
 
 ```powershell
-py lanchat.py --name Minh
+py code/lanchat.py --name Minh
 ```
 
 Trên **Máy 3 (Huy)**:
 
 ```powershell
-py lanchat.py --name Huy
+py code/lanchat.py --name Huy
 ```
 
 > **Lưu ý về tường lửa Windows (Windows Defender Firewall):**
@@ -104,16 +113,18 @@ Mở 2 hoặc 3 cửa sổ PowerShell / Terminal riêng biệt:
 
 ```powershell
 # Cửa sổ 1
-py lanchat.py --name Quan --port 5000 --downloads-dir downloads_quan
+py code/lanchat.py --name Quan --port 5000 --downloads-dir downloads_quan
 
 # Cửa sổ 2
-py lanchat.py --name Minh --port 5001 --downloads-dir downloads_minh
+py code/lanchat.py --name Minh --port 5001 --downloads-dir downloads_minh
 
 # Cửa sổ 3
-py lanchat.py --name Huy --port 5002 --downloads-dir downloads_huy
+py code/lanchat.py --name Huy --port 5002 --downloads-dir downloads_huy
 ```
 
-*(Nếu bỏ qua `--port`, chương trình mặc định chọn cổng `5000` và sẽ tự động tăng sang `5001`, `5002`... nếu cổng mặc định đang bận.)*
+Khi bỏ qua `--port`, chương trình thử lần lượt từ `5000` đến `5099` và dùng cổng TCP trống đầu tiên. Nếu chỉ định một cổng đã có người dùng, chương trình báo lỗi. Các phiên vẫn dùng chung cổng UDP để tìm nhau.
+
+Để kiểm tra, mở hai phiên không truyền `--port`, xem hai cổng TCP khác nhau rồi gõ `/list`. Lệnh `/chat 1` chỉ chọn người đã xuất hiện ở vị trí 1 trong lần `/list` gần nhất. Nếu danh sách trống hoặc người đó đã rời mạng, gõ lại `/list` để cập nhật.
 
 ### 4.3. Tham số dòng lệnh đầy đủ
 
@@ -144,12 +155,10 @@ py lanchat.py --name Huy --port 5002 --downloads-dir downloads_huy
 ### Ví dụ phiên làm việc
 
 ```text
-$ py lanchat.py --name Quan
+$ py code/lanchat.py --name Quan
 [*] Người dùng: Quan (192.168.1.10)
-[*] Đang lắng nghe trên cổng TCP 5000
-[*] Đang quảng bá trạng thái hiện diện trên cổng UDP 9999
-[*] Thư mục lưu tệp nhận: downloads
-[*] Gõ /help để xem danh sách lệnh, /list để xem người dùng trực tuyến.
+[*] Đang lắng nghe trên cổng TCP 5000 | UDP quảng bá cổng 9999
+[*] Thư mục lưu tệp: downloads | Gõ /help để xem lệnh.
 > /list
   1. Huy (192.168.1.20:5000) online
   2. Lan (192.168.1.15:5000) away
@@ -185,13 +194,32 @@ $ py lanchat.py --name Quan
 
 ### 6.1. Chạy bộ kiểm thử tự động
 
-Chạy toàn bộ kiểm thử đơn vị (`test_protocol.py`, `test_discovery.py`) và kiểm thử tích hợp đa phiên bản (`test_integration.py`):
+Chạy từng khối trong PowerShell tại thư mục `Python`. Các bài kiểm thử sẽ nhập đúng module và mở đúng file `lanchat.py` của phiên bản đang kiểm tra. `Pop-Location` đưa bạn về thư mục ban đầu.
+
+**Bản thường**
 
 ```powershell
-py -m unittest discover -s tests -v
+Push-Location .\code
+py -m unittest discover -s ..\tests -v
+Pop-Location
 ```
 
-Bộ kiểm thử tự động xác minh:
+**Bản có chú thích**
+
+```powershell
+Push-Location -LiteralPath ".\Bản có comment\code có comment"
+py -m unittest discover -s ..\..\tests -v
+Pop-Location
+```
+
+Mỗi lần chạy thành công sẽ kết thúc bằng `OK`. Các bài kiểm thử dùng nhiều phiên trên cùng máy. Để kiểm tra qua Wi-Fi giữa hai máy, làm thêm mục 4.1.
+
+Các bài kiểm thử kiểm tra những tình huống sau.
+
+- Chọn cổng tự động và báo lỗi khi chỉ định cổng TCP đã bận.
+- Chọn người theo số khi chưa gõ `/list`, khi danh sách trống hoặc khi người dùng đã rời mạng.
+- Kiểm tra xác nhận lưu tệp bị chia nhỏ, sai nội dung, quá hạn hoặc thiếu do máy nhận không lưu được.
+- Gõ `/quit` lúc đang nhận tệp và kiểm tra không còn tệp tạm.
 - Mã hóa/giải mã gói UDP `HELLO`/`GOODBYE` và lọc gói sai định dạng.
 - Đóng khung TCP trong điều kiện phân mảnh cực đoan (`1 byte/lần recv()`) và gộp nhiều khung trong cùng một lần `recv()`.
 - Bảo vệ tên tệp chống tấn công *path traversal* (`../../etc/passwd`).

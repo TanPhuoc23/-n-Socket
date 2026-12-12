@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from console import LanChatCLI
 
@@ -40,11 +42,12 @@ class TestIntegration(unittest.TestCase):
             app.stop()
         self._tmpdir.cleanup()
 
-    def _create_node(self, name):
+    def _create_node(self, name, port=0, auto_port=False):
         logs = []
         app = LanChatCLI(
             name=name,
-            tcp_port=get_free_port(socket.SOCK_STREAM),
+            tcp_port=port or get_free_port(socket.SOCK_STREAM),
+            auto_port=auto_port,
             udp_port=self.udp_port,
             downloads_dir=os.path.join(self._tmpdir.name, f"downloads_{name}"),
             broadcast_addr="127.255.255.255",
@@ -55,6 +58,80 @@ class TestIntegration(unittest.TestCase):
         app.start()
         self.apps.append((app, logs))
         return app, logs
+
+    def test_auto_port_and_explicit_conflict(self):
+        """Hai phiên thử cùng cổng. Chỉ phiên bật tự chọn cổng được phép đổi cổng."""
+        an, _ = self._create_node("An")
+        port = an.state.my_tcp_port
+        with self.assertRaises(OSError):
+            self._create_node("Chi", port)
+        binh, _ = self._create_node("Binh", port, auto_port=True)
+        self.assertNotEqual(port, binh.state.my_tcp_port)
+        self.assertTrue(wait_until(lambda: an.state.peers and binh.state.peers))
+        an.handle_line("/chat Binh")
+        self.assertEqual(an.state.partner, an.state.peer_key("127.0.0.1", binh.state.my_tcp_port))
+
+    def test_chat_index_uses_only_last_list(self):
+        """Đổi danh sách online giữa hai lần /list không được đổi người mang số 1."""
+        app = LanChatCLI("An", output_fn=lambda msg: None)
+        state = app.state
+        state.peers["b"] = dict(key="b", name="Binh", ip="127.0.0.1", port=5001, status="online")
+        self.assertIsNone(state.resolve_peer("1")[0])  # Chưa gõ /list
+        binh = state.peers.pop("b")
+        app.handle_line("/list")
+        state.peers["b"] = binh
+        self.assertIsNone(state.resolve_peer("1")[0])  # Lần /list vừa rồi trống
+        self.assertEqual(state.resolve_peer("Binh")[0], binh)
+        app.handle_line("/list")
+        state.peers["a"] = dict(binh, key="a", name="Anh", port=5002)
+        self.assertEqual(state.resolve_peer("1")[0], binh)
+        del state.peers["b"]
+        self.assertIn("ngoại tuyến", state.resolve_peer("1")[1])
+
+    def test_failed_save_does_not_report_success(self):
+        """Bên nhận không thể đổi tên tệp tạm thì bên gửi phải báo lỗi."""
+        an, logs = self._create_node("An")
+        binh, _ = self._create_node("Binh")
+        self.assertTrue(wait_until(lambda: an.state.peers))
+        an.handle_line("/chat Binh")
+        src = Path(self._tmpdir.name) / "bao cao.txt"
+        src.write_bytes(b"abc")
+        with patch("tcp.os.replace", side_effect=PermissionError("Khong the luu")):
+            an.handle_line(f'/send "{src}"')
+            self.assertTrue(wait_until(lambda: any("thất bại" in m or "Hoàn tất" in m for m in logs)))
+        self.assertTrue(any("thất bại" in m for m in logs), logs)
+        self.assertFalse(any("Hoàn tất" in m for m in logs))
+        self.assertEqual(os.listdir(binh.tcp.downloads_dir), [])
+
+    def test_quit_during_receive_deletes_partial_file(self):
+        """Giữ kết nối bên gửi mở đến sau khi tiến trình bên nhận thoát."""
+        dest = Path(self._tmpdir.name) / "recv"
+        port = get_free_port(socket.SOCK_STREAM)
+        args = [sys.executable, "lanchat.py", "--name", "An", "--port", str(port),
+                "--udp-port", str(self.udp_port), "--broadcast-addr", "127.255.255.255",
+                "--downloads-dir", str(dest)]
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, encoding="utf-8") as proc:
+            try:
+                # Chờ socket lắng nghe sẵn sàng, thay vì đoán thời gian khởi động.
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        sender = socket.create_connection(("127.0.0.1", port), timeout=0.4)
+                        break
+                    except OSError:
+                        if proc.poll() is not None or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+                with sender:
+                    sender.sendall(b"IDENT|Binh|5001|FILE|demo.txt|12345|abc")
+                    self.assertTrue(wait_until(lambda: any(dest.glob("*.part"))))
+                    _, err = proc.communicate("/quit\n", timeout=6)
+                    self.assertEqual(proc.returncode, 0, err)
+                    self.assertEqual(os.listdir(dest), [])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
     def test_multi_partner_chat_and_unread_notifications(self):
         """Tái hiện kịch bản Quan - Minh - Huy trong mục 4.2 của đề bài."""
@@ -146,6 +223,7 @@ class TestIntegration(unittest.TestCase):
         empty_received = os.path.join(minh.tcp.downloads_dir, "empty.txt")
         self.assertTrue(wait_until(lambda: os.path.exists(empty_received), timeout=5.0))
         self.assertEqual(os.path.getsize(empty_received), 0)
+        self.assertTrue(wait_until(lambda: any("empty.txt" in m and "Hoàn tất" in m for m in qlog)))
 
     def test_interrupted_file_transfer_deletes_partial_file(self):
         """Kiểm thử mục 5.3: ngắt truyền tệp giữa chừng phải báo lỗi và xóa tệp nhận dở."""
