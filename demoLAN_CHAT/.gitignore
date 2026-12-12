@@ -1,9 +1,0 @@
-.venv/
-venv/
-__pycache__/
-*.py[cod]
-.idea/
-downloads/
-.env
-.env.*
-!.env.example
